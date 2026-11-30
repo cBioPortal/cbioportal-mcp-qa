@@ -26,7 +26,7 @@ from .agent import AgentReply
 from .agent_prompt import prompt_fingerprint
 from .claude_code import HEADERS, NAVIGATOR_SERVER
 from .config import MODELS, _model_family
-from .grade import JUDGE_SCHEMA, BaseJudge, accepts_temperature
+from .grade import JUDGE_SCHEMA, BaseJudge, accepts_temperature, response_verdict
 from .mcp_http import AsyncMCPSession, MCPToolError
 from .openai_chat import (
     DATABASE_SERVER,
@@ -334,5 +334,5 @@ class APIJudge(BaseJudge):
             messages=[{"role": "user", "content": prompt}],
             output_config={"format": {"type": "json_schema", "schema": JUDGE_SCHEMA}},
         )
-        result = json.loads(next(b.text for b in response.content if b.type == "text"))
+        result = response_verdict(response)
         return result, response.usage.input_tokens, response.usage.output_tokens

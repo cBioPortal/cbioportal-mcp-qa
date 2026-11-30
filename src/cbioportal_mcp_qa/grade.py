@@ -247,6 +247,14 @@ def parse_verdict(result) -> dict:
     return result
 
 
+def response_verdict(response) -> dict:
+    """The verdict in a Messages API response; a reply without text (e.g. a refusal) is a JudgeOutputError."""
+    text = "".join(b.text for b in response.content if b.type == "text")
+    if not text:
+        raise JudgeOutputError(f"no text in the judge's reply (stop_reason {getattr(response, 'stop_reason', None)})")
+    return parse_verdict(text)
+
+
 def judge_prompt(
     q: Question, answer: str, links: list[str], renders: dict[str, dict] | None, tool_log: str
 ) -> str:
@@ -344,5 +352,5 @@ class Judge(BaseJudge):
             messages=[{"role": "user", "content": prompt}],
             output_config={"format": {"type": "json_schema", "schema": JUDGE_SCHEMA}},
         )
-        result = json.loads(next(b.text for b in response.content if b.type == "text"))
+        result = response_verdict(response)
         return result, response.usage.input_tokens, response.usage.output_tokens
