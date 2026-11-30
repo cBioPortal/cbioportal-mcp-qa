@@ -247,6 +247,10 @@ def parse_verdict(result) -> dict:
     return result
 
 
+# A verdict is a few hundred tokens; the headroom lets an occasional long reply finish instead of being cut.
+JUDGE_MAX_TOKENS = 4096
+
+
 def response_verdict(response) -> dict:
     """The verdict in a Messages API response; a reply without text (e.g. a refusal) is a JudgeOutputError."""
     text = "".join(b.text for b in response.content if b.type == "text")
@@ -347,7 +351,7 @@ class Judge(BaseJudge):
     def verdict(self, prompt: str) -> tuple[dict, int, int]:
         response = self.client.messages.create(
             model=self.model,
-            max_tokens=1024,
+            max_tokens=JUDGE_MAX_TOKENS,
             **({"extra_body": {"temperature": 0}} if accepts_temperature(self.model) else {}),
             messages=[{"role": "user", "content": prompt}],
             output_config={"format": {"type": "json_schema", "schema": JUDGE_SCHEMA}},
