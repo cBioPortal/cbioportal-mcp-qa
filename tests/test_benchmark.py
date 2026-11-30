@@ -487,3 +487,13 @@ def test_results_and_test_sets_pages_share_nav_and_width(tmp_path, monkeypatch):
     assert 'href="index.html#checks"' in sets and 'href="#checks"' in index
     style = lambda html: re.search(r"main \{ max-width: [^;]+;", html).group(0)
     assert style(index) == style(sets)
+
+
+def test_index_leaves_out_partial_runs():
+    runs = [
+        {"run_id": "20260104-0000", "n_questions": 8},
+        {"run_id": "20260103-0000", "n_questions": 161},
+        {"run_id": "20260102-0000", "n_questions": 16},
+        {"run_id": "20260101-0000", "n_questions": 146},
+    ]
+    assert [r["run_id"] for r in report_mod.full_runs(runs)] == ["20260103-0000", "20260101-0000"]
