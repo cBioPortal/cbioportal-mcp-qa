@@ -544,6 +544,19 @@ def run_setup(run: dict) -> dict:
     }
 
 
+def full_runs(runs: list[dict]) -> list[dict]:
+    """The runs (newest first) that asked the whole question set. A run with under 90% of the largest question
+    count of any run so far in the set (the set only grows) asked a subset, e.g. a re-run of a few questions, and
+    its pass rate isn't comparable; its report stays in its folder but the index leaves it out."""
+    kept, largest = [], 0
+    for run in reversed(runs):
+        n = run.get("n_questions") or 0
+        largest = max(largest, n)
+        if n >= 0.9 * largest:
+            kept.append(run)
+    return kept[::-1]
+
+
 def write_index() -> Path:
     runs = []
     for path in sorted(
@@ -567,6 +580,8 @@ def write_index() -> Path:
     sets: dict[str, list[dict]] = {}
     for run in runs:
         sets.setdefault(run.get("questions_file") or "input/questions.yaml", []).append(run)
+    for key, set_runs in sets.items():
+        sets[key] = full_runs(set_runs)
     # A setup value is flagged, with its previous value, when it differs from the next older run of the same set
     # that recorded it.
     for set_runs in sets.values():
