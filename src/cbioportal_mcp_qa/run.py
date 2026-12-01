@@ -306,7 +306,8 @@ def render_navigation_links(
     run: Run, executable: str | None, concurrency: int = 3, screenshots: bool = True
 ) -> int:
     """Open the cBioPortal links in navigation answers, and group comparison links in any answer (their session ids
-    can't be decoded), and record what each page shows. Returns the number rendered."""
+    can't be decoded), and record what each page shows; links whose last render failed are tried again. Returns the
+    number rendered."""
     renders = run.data.setdefault("renders", {})
     urls = sorted(
         {
@@ -316,7 +317,7 @@ def render_navigation_links(
             for url in cbio_links(rec["reply"]["answer"])
             if rec["question"].get("track") == "navigation" or "/comparison" in url
         }
-        - renders.keys()
+        - {url for url, r in renders.items() if r.get("ok")}
     )
     if not urls:
         return 0

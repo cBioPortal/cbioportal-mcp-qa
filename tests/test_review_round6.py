@@ -189,3 +189,15 @@ def test_private_files_stay_out_of_results(results_dir, tmp_path):
     with tempfile.TemporaryDirectory() as d:
         write_private_json(f"{d}/mcp.json", {"token": UNKNOWN})
         assert json.loads(open(f"{d}/mcp.json").read()) == {"token": UNKNOWN}  # used as is, not redacted
+
+
+def test_e2e_cookie_only_when_set(monkeypatch):
+    monkeypatch.delenv(render.E2E_COOKIE_ENV, raising=False)
+    assert render.e2e_cookies() == []
+    monkeypatch.setenv(render.E2E_COOKIE_ENV, "abc")
+    [cookie] = render.e2e_cookies()
+    assert (
+        cookie["name"] == "cbioportal_e2e"
+        and cookie["value"] == "abc"
+        and cookie["domain"] == ".cbioportal.org"
+    )
