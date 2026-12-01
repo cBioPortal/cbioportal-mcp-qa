@@ -379,3 +379,17 @@ def test_api_run_records_only_the_prompts_hash(tmp_path, monkeypatch, results_di
     for path in files:
         text = path.read_text(errors="replace")
         assert "TOP SECRET AGENT PROMPT" not in text and "Rule two is long" not in text, path
+
+
+def test_api_judge_reply_without_text_leaves_the_answer_ungraded():
+    from cbioportal_mcp_qa.grade import JudgeOutputError
+
+    class Messages:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                content=[], stop_reason="refusal", usage=SimpleNamespace(input_tokens=5, output_tokens=0)
+            )
+
+    judge = APIJudge("sonnet-4.6", "bedrock", client=SimpleNamespace(messages=Messages()))
+    with pytest.raises(JudgeOutputError, match="refusal"):
+        judge.verdict("prompt")
