@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,6 +20,18 @@ CONTENT_READY_JS = """() => {
     return i >= 0 && text.slice(i + 6).trim().length > 200;
 }"""
 LOADING_SELECTOR = ".loadingIndicator, [data-test='LoadingIndicator'], .fa-spinner"
+# Cloudflare challenges headless browsers on cbioportal.org; its skip rule lets e2e traffic through when the request
+# carries this cookie (the same one cbioportal-frontend's remote e2e sends).
+E2E_COOKIE_ENV = "CBIOPORTAL_E2E_COOKIE"
+
+
+def e2e_cookies() -> list[dict]:
+    value = os.environ.get(E2E_COOKIE_ENV)
+    if not value:
+        return []
+    return [
+        {"name": "cbioportal_e2e", "value": value, "domain": ".cbioportal.org", "path": "/", "secure": True}
+    ]
 
 
 @dataclass
@@ -43,10 +56,10 @@ def visible_text(body: str) -> str:
     return body.split(NAV_END, 1)[-1].strip()[:TEXT_CHARS]
 
 
-async def _render_one(browser, url: str, shots_dir: Path, rel_dir: str, screenshots: bool = True) -> Render:
+async def _render_one(context, url: str, shots_dir: Path, rel_dir: str, screenshots: bool = True) -> Render:
     from playwright.async_api import TimeoutError as PlaywrightTimeout
 
-    page = await browser.new_page(viewport={"width": 1400, "height": 900})
+    page = await context.new_page()
     started = time.monotonic()
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
@@ -77,6 +90,16 @@ async def _screenshot(page, url: str, shots_dir: Path, rel_dir: str) -> str:
     return f"{rel_dir}/{name}"
 
 
+async def browser_user_agent(browser) -> str:
+    """Chromium's own user agent without "Headless": www.cbioportal.org serves headless clients from a different
+    backend than browsers, so a headless user agent renders a page users never see."""
+    page = await browser.new_page()
+    try:
+        return (await page.evaluate("navigator.userAgent")).replace("HeadlessChrome", "Chrome")
+    finally:
+        await page.close()
+
+
 async def render_links(
     urls: list[str],
     shots_dir: Path,
@@ -91,10 +114,15 @@ async def render_links(
     sem = asyncio.Semaphore(concurrency)
     async with async_playwright() as p:
         browser = await p.chromium.launch(executable_path=executable, args=["--no-sandbox"])
+        context = await browser.new_context(
+            viewport={"width": 1400, "height": 900}, user_agent=await browser_user_agent(browser)
+        )
+        if cookies := e2e_cookies():
+            await context.add_cookies(cookies)
 
         async def one(url: str) -> Render:
             async with sem:
-                return await _render_one(browser, url, shots_dir, rel_dir, screenshots)
+                return await _render_one(context, url, shots_dir, rel_dir, screenshots)
 
         try:
             results = await asyncio.gather(*(one(u) for u in urls))
