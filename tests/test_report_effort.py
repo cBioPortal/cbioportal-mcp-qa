@@ -488,14 +488,14 @@ modelSpecs:
   list:
     - name: cBioPortalChatBeta
       preset: {endpoint: agents, agent_id: a, thinking: false, temperature: 0}
-    - name: cBioPortalChatBetaSonnet
+    - name: cBioPortalChatBetaSonnet55
       preset: {endpoint: agents, agent_id: a, thinking: true, thinkingBudget: 4000}
 """
     calls = []
     monkeypatch.setattr(agent_prompt, "_kubectl", lambda args, ctx: calls.append(args) or config)
     assert agent_prompt.fetch_model_specs("cbioagent-librechat-beta") == {
         "cBioPortalChatBeta": {"thinking": False},
-        "cBioPortalChatBetaSonnet": {"thinking": True, "thinkingBudget": 4000},
+        "cBioPortalChatBetaSonnet55": {"thinking": True, "thinkingBudget": 4000},
     }
     assert calls[0][:2] == ["exec", "deploy/cbioagent-librechat-beta"]
     monkeypatch.setattr(agent_prompt, "_kubectl", lambda args, ctx: "a: [sk-secret")
@@ -516,7 +516,10 @@ def test_describe_agents_records_effort_parameters():
 
 
 def test_agents_api_run_records_each_models_deployed_effort(monkeypatch, results_dir):
-    specs = {"cBioPortalChatBeta": {}, "cBioPortalChatBetaSonnet": {"thinking": True, "thinkingBudget": 4000}}
+    specs = {
+        "cBioPortalChatBeta": {},
+        "cBioPortalChatBetaSonnet55": {"thinking": True, "thinkingBudget": 4000},
+    }
     _cli(
         monkeypatch,
         ["--target", "beta", "--models", "haiku,sonnet"],
@@ -566,7 +569,7 @@ def test_report_and_index_show_per_model_deployed_effort(results_dir):
 
 def _agents_run(monkeypatch, results_dir, sonnet_spec):
     monkeypatch.setattr(cli, "_current_deployed_efforts", REAL_CURRENT_DEPLOYED_EFFORTS)
-    specs = {"cBioPortalChatBeta": {}, "cBioPortalChatBetaSonnet": sonnet_spec}
+    specs = {"cBioPortalChatBeta": {}, "cBioPortalChatBetaSonnet55": sonnet_spec}
     _cli(monkeypatch, ["--target", "beta", "--models", "haiku,sonnet"], FakeAgent(), specs=lambda d, c: specs)
     run_json = results_dir / _run_json(results_dir)["run_id"] / "run.json"
     return run_json.parent.name, run_json.read_text()
@@ -579,7 +582,7 @@ def test_agents_api_resume_refuses_a_changed_deployed_effort(monkeypatch, result
     run_id, before = _agents_run(monkeypatch, results_dir, {"thinking": False})
     changed = {
         "cBioPortalChatBeta": {},
-        "cBioPortalChatBetaSonnet": {"thinking": True, "thinkingBudget": 4000},
+        "cBioPortalChatBetaSonnet55": {"thinking": True, "thinkingBudget": 4000},
     }
     _, result = _cli(monkeypatch, ["--resume", run_id], FakeAgent(), exit_code=1, specs=lambda d, c: changed)
     assert "sonnet: 'thinking off' → 'thinking on, budget 4000'" in result.output
@@ -590,7 +593,7 @@ def test_agents_api_resume_refuses_a_changed_deployed_effort(monkeypatch, result
 
 def test_agents_api_resume_at_the_same_deployed_effort_continues(monkeypatch, results_dir):
     run_id, _ = _agents_run(monkeypatch, results_dir, {"thinking": False})
-    same = {"cBioPortalChatBeta": {}, "cBioPortalChatBetaSonnet": {"thinking": False}}
+    same = {"cBioPortalChatBeta": {}, "cBioPortalChatBetaSonnet55": {"thinking": False}}
     _, result = _cli(monkeypatch, ["--resume", run_id], FakeAgent(), specs=lambda d, c: same)
     assert "Warning: couldn't read" not in result.output
 

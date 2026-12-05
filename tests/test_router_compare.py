@@ -48,7 +48,7 @@ def test_router_target_sends_no_spec_and_beta_keeps_its_spec():
         "messages": [{"role": "user", "content": "q"}],
         "stream": False,
     }
-    assert sent_body("beta", "sonnet")["spec"] == "cBioPortalChatBetaSonnet"
+    assert sent_body("beta", "sonnet")["spec"] == "cBioPortalChatBetaSonnet55"
     assert "spec" not in sent_body("beta-unified", "unified")
     assert TARGETS["beta-router"].librechat_deployment == "cbioagent-librechat-beta"
 

@@ -106,7 +106,7 @@ uv run cbioportal-mcp-qa report 20260923-1800
 
 | `--target` | Agent | `--models` | Request |
 |---|---|---|---|
-| `beta` | unified beta agent `agent_OHVSJI9Gd6gwsDnFSL-Xl` | `haiku`, `sonnet` | with the `cBioPortalChatBeta` / `cBioPortalChatBetaSonnet` spec |
+| `beta` | unified beta agent `agent_OHVSJI9Gd6gwsDnFSL-Xl` | `haiku`, `sonnet` | with the `cBioPortalChatBeta` (Haiku 5.5) / `cBioPortalChatBetaSonnet55` (Sonnet 5.5) spec |
 | `beta-router` | handoff router `agent_cbiobeta_router` | `router` | no spec: the router and its specialists run their own models |
 | `beta-unified` | unified beta agent | `unified` | no spec: the agent's own model |
 | `prod` | prod agent `agent_9ZXhcwLIsROBQX0u4JS5F` | `haiku`, `sonnet` | with the prod specs; needs `--allow-prod` (the traffic counts in prod usage numbers) |
