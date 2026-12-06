@@ -15,7 +15,7 @@ spec.loader.exec_module(reference)
 
 def test_questions_load_with_distinct_ids_and_report_metadata():
     questions = load_questions(QUESTIONS)
-    assert [q.id for q in questions] == list(range(3001, 3005))
+    assert [q.id for q in questions] == list(range(3001, 3008))
     other_ids = {
         q.id
         for path in Path("input").glob("questions*.yaml")
@@ -25,7 +25,7 @@ def test_questions_load_with_distinct_ids_and_report_metadata():
     assert not other_ids & {q.id for q in questions}
     assert all(q.study == "gct_msk_2016" and q.has_reference and q.checked for q in questions)
     info = question_set_info(str(QUESTIONS))
-    assert info["title"] == "Germ-cell questions" and info["n_questions"] == 4
+    assert info["title"] == "Germ-cell questions" and info["n_questions"] == 7
 
 
 def test_reference_computation_keeps_site_and_histology_distinctions():
@@ -79,3 +79,32 @@ def test_checksum_rejects_changed_or_pointer_data(tmp_path):
     path.write_text("version https://git-lfs.github.com/spec/v1\n")
     with pytest.raises(ValueError, match="checksum differs"):
         reference.read_clinical(path, reference.PATIENT_SHA256)
+
+
+def test_treatment_timing_is_cross_tabulated_with_patient_resistance():
+    patients, samples = [], []
+    for n, (timing, resistance) in enumerate(
+        [("pre", "Yes"), ("pre", "No"), ("post", "Yes"), ("", "Yes"), ("post", "")]
+    ):
+        pid = str(n)
+        patients.append(
+            {"PATIENT_ID": pid, "OVERALL_PATIENT_HISTOLOGY": "SEM", "CHEMO_RESISTANT": resistance}
+        )
+        samples.append(
+            {
+                "PATIENT_ID": pid,
+                "SAMPLE_ID": "s" + pid,
+                "PRIMARY_SITE": "Testis",
+                "METASTATIC_SITE": "",
+                "ONCOTREE_CODE": "SEM",
+                "SPECIMEN_COLLECTION_PRE_OR_POST_CHEMO": timing,
+            }
+        )
+    result = reference.summarize(patients, samples)
+    assert result["timing_by_resistance"] == [
+        {"timing": "Unknown", "resistance": "Yes", "patients": 1, "samples": 1},
+        {"timing": "post", "resistance": "Unknown", "patients": 1, "samples": 1},
+        {"timing": "post", "resistance": "Yes", "patients": 1, "samples": 1},
+        {"timing": "pre", "resistance": "No", "patients": 1, "samples": 1},
+        {"timing": "pre", "resistance": "Yes", "patients": 1, "samples": 1},
+    ]

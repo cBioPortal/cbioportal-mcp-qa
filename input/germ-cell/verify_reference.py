@@ -33,7 +33,23 @@ def summarize(patients: list[dict[str, str]], samples: list[dict[str, str]]) -> 
         raise ValueError("This reference expects one sample per patient; review the counting method")
     mediastinal = [s for s in samples if s["PRIMARY_SITE"] == "Mediastinum"]
     metastatic = [s for s in samples if "mediastin" in s["METASTATIC_SITE"].lower()]
+    timing_resistance = Counter(
+        (
+            s.get("SPECIMEN_COLLECTION_PRE_OR_POST_CHEMO", "").strip().lower(),
+            patient_by_id[s["PATIENT_ID"]].get("CHEMO_RESISTANT", "").strip(),
+        )
+        for s in samples
+    )
     return {
+        "timing_by_resistance": [
+            {
+                "timing": timing or "Unknown",
+                "resistance": resistance or "Unknown",
+                "patients": count,
+                "samples": count,
+            }
+            for (timing, resistance), count in sorted(timing_resistance.items())
+        ],
         "study": "gct_msk_2016",
         "patients": len(patients),
         "samples": len(samples),

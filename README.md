@@ -104,13 +104,13 @@ uv run cbioportal-mcp-qa report 20260923-1800
 
 ### Germ-cell questions
 
-A separate four-question set checks primary mediastinal seminoma counts, primary versus metastatic site, patient versus specimen histology, and dataset limits:
+A separate seven-question set checks primary mediastinal seminoma counts, primary versus metastatic site, patient versus specimen histology, treatment timing versus resistance, and dataset limits:
 
 ```bash
-uv run cbioportal-mcp-qa run --questions-file input/questions-germ-cell.yaml --questions 3001-3004
+uv run cbioportal-mcp-qa run --questions-file input/questions-germ-cell.yaml --questions 3001-3007
 ```
 
-See [the reference notes](input/germ-cell/README.md) for the public source, pinned checksums and an offline count verifier. These are reference questions; no live-agent scores are supplied.
+See [the reference notes](input/germ-cell/README.md) for the public source, pinned checksums, an offline count verifier, and a public-cohort discovery/comparison tool with checksum-verified replay. These are reference questions; no live-agent scores are supplied.
 
 ### Targets
 
