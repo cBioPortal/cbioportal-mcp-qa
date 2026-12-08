@@ -277,6 +277,8 @@ def test_index_shows_runner_and_flags_changed_setup(tmp_path, monkeypatch):
         (tmp_path / run_id / "run.json").write_text(json.dumps(extra))
     assert report_mod.run_setup(runs["20260102-0000"]) == {
         "runner": "Claude Code 2.1.282",
+        "benchmark": None,
+        "questions": None,
         "prompt": "aaa",
         "cbioportal_mcp": "a06ebc2",
         "navigator": "1.0.0 4135b03",
@@ -288,6 +290,31 @@ def test_index_shows_runner_and_flags_changed_setup(tmp_path, monkeypatch):
     assert 'was: aaa"><span class="muted">prompt' in html[newest:middle]
     assert 'was: LibreChat"><strong>Claude Code' in html[middle:oldest]
     assert "was: LibreChat" not in html[newest:middle]
+
+
+def test_index_shows_benchmark_commit_and_question_set(tmp_path, monkeypatch):
+    monkeypatch.setattr(report_mod, "RESULTS_DIR", tmp_path)
+    question = {"id": 1, "question": "How many studies?", "expected_answer": "554"}
+    runs = {
+        "20260101-0000": {"planned_questions": [question]},
+        "20260102-0000": {
+            "planned_questions": [question | {"expected_answer": "560"}],
+            "versions": {"benchmark": {"git_commit": "abc1234", "modified": True}},
+        },
+    }
+    for run_id, extra in runs.items():
+        (tmp_path / run_id).mkdir()
+        summary = {"run_id": run_id, "target": "beta", "runner": "agents-api", "n_questions": 1, "n_gradeable": 1,
+                   "models": {"haiku": {"label": "Haiku 5.5", "pass_rate": 50.0, "errors": 0, "by_track": {},
+                                        "cost_per_pass": None, "median_latency": None}}}  # fmt: skip
+        (tmp_path / run_id / "summary.json").write_text(json.dumps(summary))
+        (tmp_path / run_id / "run.json").write_text(json.dumps(extra))
+    old, new = (report_mod.questions_fingerprint(r["planned_questions"]) for r in runs.values())
+    assert old != new and report_mod.questions_fingerprint([question]) == old
+    html = report_mod.write_index().read_text()
+    newest = html[html.index("20260102-0000") : html.index("20260101-0000")]
+    assert "<code>abc1234 (modified)</code>" in newest
+    assert f'was: {old}"><span class="muted">questions</span> <code>{new}</code>' in newest
 
 
 def test_multiturn_history_loads_and_is_validated(tmp_path):

@@ -1,5 +1,6 @@
 """Aggregate a run into stats and render the static HTML report + results index."""
 
+import hashlib
 import json
 import statistics
 from collections import Counter, defaultdict
@@ -413,6 +414,7 @@ def _headline(summary: dict) -> dict:
         "target": summary["run"]["target"],
         "runner": summary["run"].get("runner", "agents-api"),
         **{k: summary["run"].get(k) for k in RUN_SETUP_KEYS},
+        "questions_sha256": questions_fingerprint(summary["run"].get("planned_questions")),
         "reasoning_effort": reasoning_effort(summary["run"]),
         "created_at": summary["run"]["created_at"],
         "n_questions": summary["n_questions"],
@@ -503,6 +505,14 @@ def question_set_info(questions_file: str) -> dict:
     return info
 
 
+def questions_fingerprint(questions: list[dict] | None) -> str | None:
+    """Short hash of the question set a run asked (its planned_questions), so runs on the same set match."""
+    if not questions:
+        return None
+    payload = json.dumps(sorted(questions, key=lambda q: q.get("id", 0)), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()[:7]
+
+
 def run_setup(run: dict) -> dict:
     """What a run ran on, as short labels: runner, prompt and server versions (None when not recorded)."""
     v = run.get("versions") or {}
@@ -526,8 +536,12 @@ def run_setup(run: dict) -> dict:
         parts = [x for x in (version, digest and digest.removeprefix("sha256:")[:7]) if x]
         return " ".join(parts) or None
 
+    bench = v.get("benchmark") or {}
+    commit = None if bench.get("error") else bench.get("git_commit")
     return {
         "runner": runner,
+        "benchmark": commit and commit + (" (modified)" if bench.get("modified") else ""),
+        "questions": run.get("questions_sha256"),
         "prompt": prompt.get("sha256"),
         "cbioportal_mcp": server(mcp.get("version"), digests.get("cbioportal_mcp")),
         "navigator": server(nav.get("version"), digests.get("cbioportal_navigator")),
@@ -575,6 +589,11 @@ def write_index() -> Path:
         for key, m in summary["models"].items():
             if "reasoning_effort" not in m:
                 m["reasoning_effort"] = reasoning_effort(recorded or {}, key)
+        if "questions_sha256" not in summary:
+            run_json = path.parent / "run.json"
+            if recorded is None and run_json.exists():
+                recorded = json.loads(run_json.read_text())
+            summary["questions_sha256"] = questions_fingerprint((recorded or {}).get("planned_questions"))
         summary["setup"] = run_setup(summary)
         runs.append(summary)
     sets: dict[str, list[dict]] = {}

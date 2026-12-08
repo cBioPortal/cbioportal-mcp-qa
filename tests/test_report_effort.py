@@ -88,12 +88,15 @@ def test_same_model_at_two_efforts_stays_two_rows_on_the_index(results_dir):
     write_report(Run.load(str(results_dir / "20261020-0000-low")))
     write_report(high)
     html = (results_dir / "index.html").read_text()
-    assert '<th class="l">Reasoning effort</th>' in html
+    assert '<th class="l" data-sort="text">Reasoning effort</th>' in html
     rows = [r for r in html.split("<tr ")[1:] if "Qwen3.8 27B" in r]
     assert len(rows) == 2
     by_effort = {("low" if '<td class="l">low</td>' in r else "high"): r for r in rows}
     assert set(by_effort) == {"low", "high"}
-    assert "<td>50%</td>" in by_effort["low"] and "<td>100%</td>" in by_effort["high"]
+    assert (
+        '<td data-v="50.0">50%</td>' in by_effort["low"]
+        and '<td data-v="100.0">100%</td>' in by_effort["high"]
+    )
 
 
 def test_legacy_runs_without_an_effort_render(results_dir):
@@ -132,7 +135,9 @@ def test_legacy_runs_without_an_effort_render(results_dir):
         html.index(f"{r}-0000/report.html") for r in ("20260103", "20260102", "20260101")
     )
     # The cell after the model's (other cells can be "–" too).
-    effort_cell = '<td class="l"><span class="swatch model"></span>Haiku 4.5</td>\n      <td class="l">{}</td>'
+    effort_cell = (
+        '<td class="l"><span class="swatch model"></span>Haiku 4.5</td>\n      <td class="l">{}</td>'
+    )
     assert effort_cell.format("–") in html[newest:middle]
     assert effort_cell.format("default") in html[middle:oldest]
     assert effort_cell.format("–") in html[oldest:]
