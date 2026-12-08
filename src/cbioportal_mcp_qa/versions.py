@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -129,8 +130,26 @@ def claude_code() -> str:
     return subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
 
 
+REPO_DIR = Path(__file__).resolve().parents[2]
+
+
+def benchmark() -> dict:
+    """The benchmark's own commit; `modified` when files outside results/ differ from it."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True, timeout=30, check=True
+        ).stdout.strip()
+
+    return {
+        "git_commit": git("rev-parse", "--short=7", "HEAD"),
+        "modified": bool(git("status", "--porcelain", "--", ".", ":!results")),
+    }
+
+
 def collect(settings, runner: str, target: str) -> dict:
     versions = {
+        "benchmark": _probe(benchmark),
         "cbioportal_api": _probe(cbioportal_api),
         "cbioportal_navigator": _probe(lambda: mcp_server(settings.navigator_mcp_url)),
     }
