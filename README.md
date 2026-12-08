@@ -1,6 +1,6 @@
-# cBioPortalChat benchmark
+# cBioChat benchmark
 
-Benchmarks the deployed cBioPortalChat agent by asking it every question in
+Benchmarks the deployed cBioChat agent by asking it every question in
 [`input/questions.yaml`](input/questions.yaml) through LibreChat's Agents API, then grading the answers.
 Because it calls the real deployment, a run measures what users get: the same system prompt, MCP tools
 (cbioportal-database, cbioportal-navigator), prompt caching and model.
