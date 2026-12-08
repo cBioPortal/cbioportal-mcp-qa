@@ -732,7 +732,7 @@ def _grade_command(
 
 @click.group()
 def cli() -> None:
-    """Benchmark cBioPortalChat by asking the deployed agent the questions in input/questions.yaml."""
+    """Benchmark cBioChat by asking the deployed agent the questions in input/questions.yaml."""
 
 
 @cli.command("mcp-login")
