@@ -198,7 +198,7 @@ def _resume_command(output: str) -> list[str]:
 def test_run_stops_on_the_limit_with_the_resume_command(monkeypatch, results_dir, cli_run):
     fake = FakeClaude(monkeypatch, lambda q, n: (limited(), 0.0) if n == 2 else (answered(), 0.1))
     out = cli_run(
-        fake, "--questions", "1-8", "--concurrency", "2", "--no-grade", "--no-render",
+        fake, "--questions", "1-9", "--concurrency", "2", "--no-grade", "--no-render",
         "--claude-code-trust-org-policy",
     )  # fmt: skip
     assert out.exit_code == 1, out.output
