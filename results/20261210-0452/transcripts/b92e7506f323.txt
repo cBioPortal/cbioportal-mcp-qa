@@ -1,0 +1,185 @@
+Q (gemini-4-neon): How many patients have an EGFR amplification in the TCGA Lung Adenocarcinoma study?
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ list_studies
+{"search": "TCGA Lung Adenocarcinoma"}
+
+◀ result
+[{"cancer_study_identifier":"luad_tcga","name":"Lung Adenocarcinoma (TCGA, Firehose Legacy)","type_of_cancer_id":"luad","sample_count":586,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=luad_tcga"},{"cancer_study_identifier":"luad_tcga_gdc","name":"Lung Adenocarcinoma (TCGA GDC, 2025)","type_of_cancer_id":"luad","sample_count":571,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=luad_tcga_gdc"},{"cancer_study_identifier":"luad_tcga_pan_can_atlas_2018","name":"Lung Adenocarcinoma (TCGA, PanCancer Atlas)","type_of_cancer_id":"luad","sample_count":566,"has_guide":true,"url":"https://www.cbioportal.org/study/summary?id=luad_tcga_pan_can_atlas_2018"},{"cancer_study_identifier":"luad_tcga_pub","name":"Lung Adenocarcinoma (TCGA, Nature 2014)","type_of_cancer_id":"luad","sample_count":230,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=luad_tcga_pub"}]
+
+▶ read_guide
+{"uri": "cbioportal://mutation-frequency-guide"}
+
+◀ result
+null
+
+▶ get_study_guide
+{"study_id": "luad_tcga_pan_can_atlas_2018"}
+
+◀ result
+# Lung Adenocarcinoma (TCGA, PanCancer Atlas)
+
+**Study ID:** `luad_tcga_pan_can_atlas_2018`
+
+See `_tcga_pancan_template.md` for common TCGA clinical attributes.
+
+## Study-Specific Attributes
+
+### Not available in this study
+- **Smoking history / pack-years**: no smoking attribute. Say smoking status is not available here rather than inferring it.
+- **EGFR / KRAS / ALK status**: no clinical status attributes. Derive EGFR and KRAS status from mutation data, and ALK fusions from structural-variant data (5 samples with an ALK SV in `genomic_event_derived`).
+- `SUBTYPE` is `LUAD` (502) or blank (64) and carries no molecular subtype. `GRADE` is blank for all samples.
+
+## Key Genes - Driver Mutations
+| Gene | Frequency | Notes |
+|------|-----------|-------|
+| KRAS | ~30% | G12C targetable with sotorasib/adagrasib |
+| EGFR | ~15% | L858R, exon 19 del targetable with TKIs |
+| ALK | ~5% | Fusions targetable with crizotinib, etc. |
+| BRAF | ~5% | V600E targetable |
+| ROS1 | ~2% | Fusions targetable |
+| RET | ~2% | Fusions targetable |
+| MET | ~3% | Exon 14 skipping, amplification |
+
+## Notes
+- Driver mutations are largely mutually exclusive
+- STK11 and KEAP1 mutations associated with poor immunotherapy response
+
+
+▶ get_alteration_frequency
+{"alteration_type": "amplification", "gene": "EGFR", "study_id": "luad_tcga_pan_can_atlas_2018"}
+
+◀ result
+{"gene":"EGFR","study_id":"luad_tcga_pan_can_atlas_2018","columns":["alteration_type","altered_samples","profiled_samples","frequency_pct"],"rows":[["amplification",26,511,5.1]],"provenance":"numerator: distinct samples with the alteration (off-panel calls, UNCALLED mutations and UNCALLED SVs excluded); denominator: distinct samples profiled for this gene (gene on the sample's panel, or WES = all genes); CNA denominator: discrete CNA profiles only","source":"live"}
+
+▶ resolve_and_route
+{"studyIds": ["luad_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"luad_tcga_pan_can_atlas_2018","name":"Lung Adenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":566,"studyViewUrl":"https://www.cbioportal.org/study?id=luad_tcga_pan_can_atlas_2018","metadata":{"clinicalAttributeIds":["AGE","AJCC_PATHOLOGIC_TUMOR_STAGE","AJCC_STAGING_EDITION","ANEUPLOIDY_SCORE","BUFFA_HYPOXIA_SCORE","CANCER_TYPE","CANCER_TYPE_ACRONYM","CANCER_TYPE_DETAILED","DAYS_LAST_FOLLOWUP","DAYS_TO_BIRTH","DAYS_TO_INITIAL_PATHOLOGIC_DIAGNOSIS","DFS_MONTHS","DFS_STATUS","DSS_MONTHS","DSS_STATUS","ETHNICITY","FORM_COMPLETION_DATE","FRACTION_GENOME_ALTERED","GENETIC_ANCESTRY_LABEL","GRADE","HISTORY_NEOADJUVANT_TRTYN","ICD_10","ICD_O_3_HISTOLOGY","ICD_O_3_SITE","INFORMED_CONSENT_VERIFIED","IN_PANCANPATHWAYS_FREEZE","MSI_SCORE_MANTIS","MSI_SENSOR_SCORE","MUTATION_COUNT","NEW_TUMOR_EVENT_AFTER_INITIAL_TREATMENT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","OTHER_PATIENT_ID","PATH_M_STAGE","PATH_N_STAGE","PATH_T_STAGE","PERSON_NEOPLASM_CANCER_STATUS","PFS_MONTHS","PFS_STATUS","PRIMARY_LYMPH_NODE_PRESENTATION_ASSESSMENT","PRIOR_DX","RACE","RADIATION_THERAPY","RAGNUM_HYPOXIA_SCORE","SAMPLE_COUNT","SAMPLE_TYPE","SEX","SOMATIC_STATUS","SUBTYPE","TBL_SCORE","TISSUE_PROSPECTIVE_COLLECTION_INDICATOR","TISSUE_RETROSPECTIVE_COLLECTION_INDICATOR","TISSUE_SOURCE_SITE","TISSUE_SOURCE_SITE_CODE","TMB_NONSYNONYMOUS","TUMOR_TISSUE_SITE","TUMOR_TYPE","WEIGHT","WINTER_HYPOXIA_SCORE"],"molecularProfileIds":["luad_tcga_pan_can_atlas_2018_gistic","luad_tcga_pan_can_atlas_2018_log2CNA","luad_tcga_pan_can_atlas_2018_mutations","luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","luad_tcga_pan_can_atlas_2018_rppa","luad_tcga_pan_can_atlas_2018_rppa_Zscores","luad_tcga_pan_can_atlas_2018_structural_variants"],"genericAssayProfiles":["luad_tcga_pan_can_atlas_2018_armlevel_cna","luad_tcga_pan_can_atlas_2018_genetic_ancestry","luad_tcga_pan_can_atlas_2018_methylation_hm27_hm450_merge","luad_tcga_pan_can_atlas_2018_methylation_hm450"],"heatmapProfileIds":["luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","luad_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","luad_tcga_pan_can_atlas_2018_rppa_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","protein","generic_assay_armlevel_cna","generic_assay_genetic_ancestry","generic_assay_methylation"]}}]}}
+
+▶ navigate_to_study_view
+{"filterJson": {"geneFilters": [{"geneQueries": [[{"alterations": ["AMP"], "hugoGeneSymbol": "EGFR"}]], "molecularProfileIds": ["luad_tcga_pan_can_atlas_2018_gistic"]}]}, "studyIds": ["luad_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/study/summary?id=luad_tcga_pan_can_atlas_2018#filterJson=%7B%22geneFilters%22%3A%5B%7B%22geneQueries%22%3A%5B%5B%7B%22alterations%22%3A%5B%22AMP%22%5D%2C%22hugoGeneSymbol%22%3A%22EGFR%22%7D%5D%5D%2C%22molecularProfileIds%22%3A%5B%22luad_tcga_pan_can_atlas_2018_gistic%22%5D%7D%5D%7D","url":"https://www.cbioportal.org/study/summary?id=luad_tcga_pan_can_atlas_2018#filterJson=%7B%22geneFilters%22%3A%5B%7B%22geneQueries%22%3A%5B%5B%7B%22alterations%22%3A%5B%22AMP%22%5D%2C%22hugoGeneSymbol%22%3A%22EGFR%22%7D%5D%5D%2C%22molecularProfileIds%22%3A%5B%22luad_tcga_pan_can_atlas_2018_gistic%22%5D%7D%5D%7D","data":{"studyIds":["luad_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"luad_tcga_pan_can_atlas_2018","name":"Lung Adenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":566}],"tab":"summary","hasFilters":true,"hasPlotsConfig":false,"pageDescription":"Overview of all study data displayed as interactive charts summarizing available clinical and genomic data. Click within a chart to filter. Additional charts may be available in the Charts menu."}}
+
+▶ navigate_to_results_view
+{"genes": ["EGFR: AMP"], "studyIds": ["luad_tcga_pan_can_atlas_2018"], "tab": "oncoprint"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/oncoprint?cancer_study_list=luad_tcga_pan_can_atlas_2018&gene_list=EGFR%3A+AMP&case_set_id=luad_tcga_pan_can_atlas_2018_all","url":"https://www.cbioportal.org/results/oncoprint?cancer_study_list=luad_tcga_pan_can_atlas_2018&gene_list=EGFR%3A+AMP&case_set_id=luad_tcga_pan_can_atlas_2018_all","data":{"studyIds":["luad_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"luad_tcga_pan_can_atlas_2018","name":"Lung Adenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":566}],"genes":["EGFR"],"caseSetId":"luad_tcga_pan_can_atlas_2018_all","pageDescription":"Visual summary of alterations in queried genes across samples."}}
+
+▶ clickhouse_list_table_columns
+{"table": "genomic_event_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["hugo_gene_symbol","String","HUGO gene symbol (e.g., TP53, KRAS, BRAF). Use for gene-specific queries."],["entrez_gene_id","Int32",""],["gene_panel_stable_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_stable_id","LowCardinality(String)",""],["variant_type","LowCardinality(String)","Type of genomic event: \"mutation\" for SNVs/indels, \"cna\" for copy number alterations, \"structural_variant\" for SVs. Always filter by this."],["mutation_variant","String","Protein change notation (e.g., p.V600E, p.R175H). Use for specific variant queries. \"NA\" for non-mutation events."],["mutation_type","LowCardinality(String)",""],["mutation_status","LowCardinality(String)","For mutations: Somatic, Germline, UNKNOWN, or UNCALLED. Filter mutation_status != \"UNCALLED\" to exclude uncertain calls. Include all other statuses."],["driver_filter","LowCardinality(String)",""],["driver_filter_annotation","String",""],["driver_tiers_filter","LowCardinality(String)",""],["driver_tiers_filter_annotation","String",""],["cna_alteration","Nullable(Int8)","Copy number alteration: only 2 = amplification (AMP) and -2 = deep deletion (HOMDEL) are stored. Shallow deletion (-1), diploid (0) and gain (1) are not in this table; query genetic_alteration_derived WHERE profile_type = 'gistic' (alteration_value is a String, e.g. '-1'). NULL for non-CNA events."],["cna_cytoband","String",""],["sv_event_info","String",""],["patient_unique_id","String",""],["off_panel","Bool","Boolean: 1 = mutation outside gene panel coverage (off-panel), 0 = within panel (on-panel). Filter off_panel = 0 for reliable frequency calculations."]]}
+
+▶ get_alteration_frequency
+{"alteration_type": "any", "gene": "EGFR", "study_id": "luad_tcga_pan_can_atlas_2018"}
+
+◀ result
+{"gene":"EGFR","study_id":"luad_tcga_pan_can_atlas_2018","columns":["alteration_type","altered_samples","profiled_samples","frequency_pct"],"rows":[["any",84,566,14.8],["mutation",70,566,12.4],["amplification",26,511,5.1],["deep_deletion",3,511,0.6]],"provenance":"numerator: distinct samples with the alteration (off-panel calls, UNCALLED mutations and UNCALLED SVs excluded); denominator: distinct samples profiled for this gene (gene on the sample's panel, or WES = all genes); CNA denominator: discrete CNA profiles only","source":"live"}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    uniqExact(patient_unique_id) AS amp_patients,\n    uniqExact(sample_unique_id) AS amp_samples\nFROM genomic_event_derived\nWHERE cancer_study_identifier = 'luad_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'EGFR'\n  AND variant_type = 'cna'\n  AND cna_alteration = 2\n  AND off_panel = 0"}
+
+◀ result
+{"columns":["amp_patients","amp_samples"],"rows":[[26,26]],"row_count":1}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    uniqExact(patient_unique_id) AS total_patients_with_events,\n    uniqExact(sample_unique_id) AS total_samples_with_events,\n    uniqExactIf(patient_unique_id, variant_type = 'cna') AS cna_patients_with_events,\n    uniqExactIf(sample_unique_id, variant_type = 'cna') AS cna_samples_with_events\nFROM genomic_event_derived\nWHERE cancer_study_identifier = 'luad_tcga_pan_can_atlas_2018'"}
+
+◀ result
+{"columns":["total_patients_with_events","total_samples_with_events","cna_patients_with_events","cna_samples_with_events"],"rows":[[566,566,490,490]],"row_count":1}
+
+═ answer (success)
+In the **Lung Adenocarcinoma (TCGA, PanCancer Atlas)** cohort (566 patients, 1 sample per patient), **26 patients** have an **EGFR** amplification — **5.1%** of the **511** patients profiled for copy number alterations (**26 / 511**).
+
+### EGFR Alteration Breakdown (TCGA, PanCancer Atlas)
+| Alteration Type | Altered Patients (Samples) | Profiled Denominator | Frequency |
+|---|---:|---:|---:|
+| **Amplification** | **26** | **511** | **5.1%** |
+| Mutation | 70 | 566 | 12.4% |
+| Deep deletion | 3 | 511 | 0.6% |
+| Any alteration | 84 | 566 | 14.8% |
+
+*Other TCGA Lung Adenocarcinoma versions are also available if you prefer a different release: [Lung Adenocarcinoma (TCGA, Firehose Legacy)](https://www.cbioportal.org/study/summary?id=luad_tcga) (586 samples), [Lung Adenocarcinoma (TCGA GDC, 2025)](https://www.cbioportal.org/study/summary?id=luad_tcga_gdc) (571 samples), and [Lung Adenocarcinoma (TCGA, Nature 2014)](https://www.cbioportal.org/study/summary?id=luad_tcga_pub) (230 samples).*
+
+### Explore in cBioPortal
+- **[StudyView — EGFR-Amplified Cohort Overview](https://www.cbioportal.org/study/summary?id=luad_tcga_pan_can_atlas_2018#filterJson=%7B%22geneFilters%22%3A%5B%7B%22geneQueries%22%3A%5B%5B%7B%22alterations%22%3A%5B%22AMP%22%5D%2C%22hugoGeneSymbol%22%3A%22EGFR%22%7D%5D%5D%2C%22molecularProfileIds%22%3A%5B%22luad_tcga_pan_can_atlas_2018_gistic%22%5D%7D%5D%7D)** — Filtered to the 26 EGFR-amplified patients to inspect clinical and genomic summaries.
+- **[OncoPrint — EGFR Amplifications](https://www.cbioportal.org/results/oncoprint?cancer_study_list=luad_tcga_pan_can_atlas_2018&gene_list=EGFR%3A+AMP&case_set_id=luad_tcga_pan_can_atlas_2018_all)** — Sample-level view of EGFR amplifications across the cohort.
+
+### Possible Next Steps
+- Check how many of these 26 EGFR-amplified patients also carry an **EGFR** mutation (co-occurring mutation + amplification).
+- Compare clinical features or survival between EGFR-amplified and non-amplified patients in cBioPortal's Group Comparison / Survival view.
+- Pull the same EGFR amplification count for one of the alternative TCGA LUAD releases (e.g., TCGA GDC, 2025 or Firehose Legacy).

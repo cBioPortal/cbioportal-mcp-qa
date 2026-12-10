@@ -1,0 +1,256 @@
+Q (gemini-4-neon): In the TCGA PanCancer Atlas breast cancer study, what is the concordance between ERBB2 copy number amplification, mRNA overexpression, and protein overexpression?
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ list_studies
+{"search": "breast pancancer"}
+
+◀ result
+[{"cancer_study_identifier":"brca_tcga_pan_can_atlas_2018","name":"Breast Invasive Carcinoma (TCGA, PanCancer Atlas)","type_of_cancer_id":"brca","sample_count":1084,"has_guide":true,"url":"https://www.cbioportal.org/study/summary?id=brca_tcga_pan_can_atlas_2018"}]
+
+▶ read_guide
+{"uri": "cbioportal://statistical-tests-guide"}
+
+◀ result
+null
+
+▶ get_study_guide
+{"study_id": "brca_tcga_pan_can_atlas_2018"}
+
+◀ result
+# Breast Invasive Carcinoma (TCGA, PanCancer Atlas)
+
+**Study ID:** `brca_tcga_pan_can_atlas_2018`
+
+See `_tcga_pancan_template.md` for common TCGA clinical attributes.
+
+## Study-Specific Attributes
+
+### Molecular Subtypes
+| Attribute | Description | Values (patients) |
+|-----------|-------------|--------|
+| `SUBTYPE` | PAM50 molecular subtype | `BRCA_LumA` 499, `BRCA_LumB` 197, `BRCA_Basal` 171, `BRCA_Her2` 78, `BRCA_Normal` 36, blank 103 |
+
+### Histology
+| Attribute | Description | Values (samples) |
+|-----------|-------------|--------|
+| `CANCER_TYPE_DETAILED` | Histological type | Breast Invasive Ductal Carcinoma 780, Breast Invasive Lobular Carcinoma 201, Breast Invasive Carcinoma (NOS) 77, Breast Invasive Mixed Mucinous Carcinoma 17, Metaplastic Breast Cancer 8, Invasive Breast Carcinoma 1 |
+
+### Not available in this study
+- **ER / PR / HER2 receptor status and triple-negative status**: no clinical attribute; say it is not available here. Do not infer receptor status from `SUBTYPE`: PAM50 is an expression-based classification, not IHC/FISH. If the user accepts an expression-based proxy, `BRCA_Basal` (≈ triple-negative) or `BRCA_Her2` can be offered, labelled as PAM50. ERBB2 amplification is available from CNA data.
+- `GRADE` is blank for all samples.
+
+## Key Genes
+- **TP53**: Most frequently mutated (~30%)
+- **PIK3CA**: Common in ER+ tumors (~35%)
+- **CDH1**: Enriched in lobular carcinoma
+- **GATA3**: Luminal marker
+- **ERBB2**: HER2 amplification target
+
+## Notes
+- Molecular subtypes (PAM50) correlate strongly with clinical behavior
+- Lobular vs ductal distinction has different mutation profiles
+
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "genomic_event_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["hugo_gene_symbol","String","HUGO gene symbol (e.g., TP53, KRAS, BRAF). Use for gene-specific queries."],["entrez_gene_id","Int32",""],["gene_panel_stable_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_stable_id","LowCardinality(String)",""],["variant_type","LowCardinality(String)","Type of genomic event: \"mutation\" for SNVs/indels, \"cna\" for copy number alterations, \"structural_variant\" for SVs. Always filter by this."],["mutation_variant","String","Protein change notation (e.g., p.V600E, p.R175H). Use for specific variant queries. \"NA\" for non-mutation events."],["mutation_type","LowCardinality(String)",""],["mutation_status","LowCardinality(String)","For mutations: Somatic, Germline, UNKNOWN, or UNCALLED. Filter mutation_status != \"UNCALLED\" to exclude uncertain calls. Include all other statuses."],["driver_filter","LowCardinality(String)",""],["driver_filter_annotation","String",""],["driver_tiers_filter","LowCardinality(String)",""],["driver_tiers_filter_annotation","String",""],["cna_alteration","Nullable(Int8)","Copy number alteration: only 2 = amplification (AMP) and -2 = deep deletion (HOMDEL) are stored. Shallow deletion (-1), diploid (0) and gain (1) are not in this table; query genetic_alteration_derived WHERE profile_type = 'gistic' (alteration_value is a String, e.g. '-1'). NULL for non-CNA events."],["cna_cytoband","String",""],["sv_event_info","String",""],["patient_unique_id","String",""],["off_panel","Bool","Boolean: 1 = mutation outside gene panel coverage (off-panel), 0 = within panel (on-panel). Filter off_panel = 0 for reliable frequency calculations."]]}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT profile_type, count() AS rows, count(DISTINCT sample_unique_id) AS samples\nFROM genetic_alteration_derived\nWHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'ERBB2'\nGROUP BY profile_type\nORDER BY profile_type"}
+
+◀ result
+{"columns":["profile_type","rows","samples"],"rows":[["gistic",1070,1070],["log2CNA",1070,1070],["protein_quantification",105,105],["protein_quantification_zscores",105,105],["rna_seq_v2_mrna",1082,1082],["rna_seq_v2_mrna_median_Zscores",1082,1082],["rna_seq_v2_mrna_median_all_sample_Zscores",1082,1082],["rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores",1082,1082],["rppa",876,876],["rppa_Zscores",876,876]],"row_count":10}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    profile_type,\n    countIf(alteration_value NOT IN ('', 'NA') AND toFloat64OrNull(alteration_value) IS NOT NULL) AS valid_samples,\n    countIf(toFloat64OrNull(alteration_value) = 2) AS eq_2,\n    countIf(toFloat64OrNull(alteration_value) > 2) AS gt_2,\n    round(medianIf(toFloat64OrNull(alteration_value), toFloat64OrNull(alteration_value) IS NOT NULL), 2) AS med,\n    round(minIf(toFloat64OrNull(alteration_value), toFloat64OrNull(alteration_value) IS NOT NULL), 2) AS min_v,\n    round(maxIf(toFloat64O…"}
+
+◀ result
+{"columns":["profile_type","valid_samples","eq_2","gt_2","med","min_v","max_v"],"rows":[["gistic",1070,123,0,0.0,-1.0,2.0],["log2CNA",1070,1,113,0.01,-0.92,3.66],["protein_quantification",105,0,2,-0.85,-2.43,2.52],["protein_quantification_zscores",105,0,7,-0.29,-2.06,3.49],["rna_seq_v2_mrna",1082,0,1082,7025.3,154.85,380668.0],["rna_seq_v2_mrna_median_Zscores",1082,0,168,-0.13,-2.22,113.26],["rna_seq_v2_mrna_median_all_sample_Zscores",1082,0,75,-0.13,-3.8,3.72],["rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores",1082,0,119,0.77,-3.84,5.6],["rppa",876,0,85,0.64,-0.99,5.01],["rppa_Zscores",876,0,53,-0.2,-1.85,4.24]],"row_count":10}
+
+▶ clickhouse_run_select_query
+{"query": "WITH cna AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS gistic_val\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol = 'ERBB2'\n      AND profile_type = 'gistic'\n      AND alteration_value NOT IN ('', 'NA')\n      AND toFloat64OrNull(alteration_value) IS NOT NULL\n),\nmrna_dip AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS mrna_z_dip\n    FROM genetic_alteration_derived\n    WHERE cancer…"}
+
+◀ result
+{"columns":["cna_amp","mrna_high","prot_high","samples"],"rows":[[1,1,1,50],[1,1,0,44],[1,0,0,7],[0,1,1,2],[0,1,0,41],[0,0,0,719]],"row_count":6}
+
+▶ clickhouse_run_select_query
+{"query": "WITH cna AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS log2_cna\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol = 'ERBB2'\n      AND profile_type = 'log2CNA'\n      AND alteration_value NOT IN ('', 'NA')\n      AND toFloat64OrNull(alteration_value) IS NOT NULL\n),\nmrna AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS mrna_val\n    FROM genetic_alteration_derived\n    WHERE cancer_study_…"}
+
+◀ result
+{"columns":["n_all3","spearman_cna_mrna","spearman_cna_rppa","spearman_mrna_rppa"],"rows":[[863,0.665,0.55,0.621]],"row_count":1}
+
+▶ clickhouse_run_select_query
+{"query": "WITH cna AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS gistic_val\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol = 'ERBB2'\n      AND profile_type = 'gistic'\n      AND alteration_value NOT IN ('', 'NA')\n      AND toFloat64OrNull(alteration_value) IS NOT NULL\n),\nmrna_all AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS mrna_z_all\n    FROM genetic_alteration_derived\n    WHERE cancer…"}
+
+◀ result
+{"columns":["cna_amp","mrna_high","prot_high","samples"],"rows":[[1,1,1,42],[1,1,0,16],[1,0,1,8],[1,0,0,35],[0,1,1,2],[0,1,0,2],[0,0,0,758]],"row_count":7}
+
+▶ clickhouse_run_select_query
+{"query": "WITH cna AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS gistic_val\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol = 'ERBB2'\n      AND profile_type = 'gistic'\n      AND alteration_value NOT IN ('', 'NA')\n      AND toFloat64OrNull(alteration_value) IS NOT NULL\n),\nmrna_dip AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS mrna_z_dip\n    FROM genetic_alteration_derived\n    WHERE cancer…"}
+
+◀ result
+{"columns":["pair","n","both_pos","a_only","b_only","both_neg"],"rows":[["CNA vs mRNA (diploid z>2)",1068,112,10,53,893],["CNA vs RPPA (z>2)",865,50,52,2,761],["mRNA (diploid z>2) vs RPPA (z>2)",874,53,87,0,734]],"row_count":3}
+
+▶ resolve_and_route
+{"studyIds": ["brca_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"brca_tcga_pan_can_atlas_2018","name":"Breast Invasive Carcinoma (TCGA, PanCancer Atlas)","sampleCount":1084,"studyViewUrl":"https://www.cbioportal.org/study?id=brca_tcga_pan_can_atlas_2018","metadata":{"clinicalAttributeIds":["AGE","AJCC_PATHOLOGIC_TUMOR_STAGE","AJCC_STAGING_EDITION","ANEUPLOIDY_SCORE","BUFFA_HYPOXIA_SCORE","CANCER_TYPE","CANCER_TYPE_ACRONYM","CANCER_TYPE_DETAILED","DAYS_LAST_FOLLOWUP","DAYS_TO_BIRTH","DAYS_TO_INITIAL_PATHOLOGIC_DIAGNOSIS","DFS_MONTHS","DFS_STATUS","DSS_MONTHS","DSS_STATUS","ETHNICITY","FORM_COMPLETION_DATE","FRACTION_GENOME_ALTERED","GENETIC_ANCESTRY_LABEL","GRADE","HISTORY_NEOADJUVANT_TRTYN","ICD_10","ICD_O_3_HISTOLOGY","ICD_O_3_SITE","INFORMED_CONSENT_VERIFIED","IN_PANCANPATHWAYS_FREEZE","MSI_SCORE_MANTIS","MSI_SENSOR_SCORE","MUTATION_COUNT","NEW_TUMOR_EVENT_AFTER_INITIAL_TREATMENT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","OTHER_PATIENT_ID","PATH_M_STAGE","PATH_N_STAGE","PATH_T_STAGE","PERSON_NEOPLASM_CANCER_STATUS","PFS_MONTHS","PFS_STATUS","PRIMARY_LYMPH_NODE_PRESENTATION_ASSESSMENT","PRIOR_DX","RACE","RADIATION_THERAPY","RAGNUM_HYPOXIA_SCORE","SAMPLE_COUNT","SAMPLE_TYPE","SEX","SOMATIC_STATUS","SUBTYPE","TBL_SCORE","TISSUE_PROSPECTIVE_COLLECTION_INDICATOR","TISSUE_RETROSPECTIVE_COLLECTION_INDICATOR","TISSUE_SOURCE_SITE","TISSUE_SOURCE_SITE_CODE","TMB_NONSYNONYMOUS","TUMOR_TISSUE_SITE","TUMOR_TYPE","WEIGHT","WINTER_HYPOXIA_SCORE"],"molecularProfileIds":["brca_tcga_pan_can_atlas_2018_gistic","brca_tcga_pan_can_atlas_2018_log2CNA","brca_tcga_pan_can_atlas_2018_mutations","brca_tcga_pan_can_atlas_2018_protein_quantification","brca_tcga_pan_can_atlas_2018_protein_quantification_zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","brca_tcga_pan_can_atlas_2018_rppa","brca_tcga_pan_can_atlas_2018_rppa_Zscores","brca_tcga_pan_can_atlas_2018_structural_variants"],"genericAssayProfiles":["brca_tcga_pan_can_atlas_2018_armlevel_cna","brca_tcga_pan_can_atlas_2018_genetic_ancestry","brca_tcga_pan_can_atlas_2018_methylation_hm27_hm450_merge","brca_tcga_pan_can_atlas_2018_methylation_hm450","brca_tcga_pan_can_atlas_2018_phosphoprotein_quantification"],"heatmapProfileIds":["brca_tcga_pan_can_atlas_2018_protein_quantification_zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","brca_tcga_pan_can_atlas_2018_rppa_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","protein","generic_assay_armlevel_cna","generic_assay_genetic_anc … (83 more chars)
+
+▶ navigate_to_results_view
+{"genes": ["ERBB2: AMP EXP > 2 PROT > 2"], "oncoprintHeatmapTracks": [{"entities": ["ERBB2"], "molecularProfileId": "brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores"}, {"entities": ["ERBB2"], "molecularProfileId": "brca_tcga_pan_can_atlas_2018_rppa_Zscores"}], "profileFilter": "mutations,gistic,structural_variants,rna_seq_v2_mrna_median_Zscores,rppa_Zscores", "rppaScoreThreshold": 2, "studyIds": ["brca_tcga_pan_can_atlas_2018"], "tab": "oncoprint", "zScoreThreshold": 2}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/oncoprint?cancer_study_list=brca_tcga_pan_can_atlas_2018&gene_list=ERBB2%3A+AMP+EXP+%3E+2+PROT+%3E+2&case_set_id=brca_tcga_pan_can_atlas_2018_all&Z_SCORE_THRESHOLD=2&RPPA_SCORE_THRESHOLD=2&profileFilter=mutations%2Cgistic%2Cstructural_variants%2Crna_seq_v2_mrna_median_Zscores%2Crppa_Zscores&heatmap_track_groups=brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores%2CERBB2%3Bbrca_tcga_pan_can_atlas_2018_rppa_Zscores%2CERBB2","url":"https://www.cbioportal.org/results/oncoprint?cancer_study_list=brca_tcga_pan_can_atlas_2018&gene_list=ERBB2%3A+AMP+EXP+%3E+2+PROT+%3E+2&case_set_id=brca_tcga_pan_can_atlas_2018_all&Z_SCORE_THRESHOLD=2&RPPA_SCORE_THRESHOLD=2&profileFilter=mutations%2Cgistic%2Cstructural_variants%2Crna_seq_v2_mrna_median_Zscores%2Crppa_Zscores&heatmap_track_groups=brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores%2CERBB2%3Bbrca_tcga_pan_can_atlas_2018_rppa_Zscores%2CERBB2","data":{"studyIds":["brca_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"brca_tcga_pan_can_atlas_2018","name":"Breast Invasive Carcinoma (TCGA, PanCancer Atlas)","sampleCount":1084}],"genes":["ERBB2"],"caseSetId":"brca_tcga_pan_can_atlas_2018_all","oncoprintHeatmapTracks":[{"molecularProfileId":"brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","entities":["ERBB2"]},{"molecularProfileId":"brca_tcga_pan_can_atlas_2018_rppa_Zscores","entities":["ERBB2"]}],"pageDescription":"Visual summary of alterations in queried genes across samples."}}
+
+▶ navigate_to_study_view
+{"plotsHorzSelection": {"dataType": "COPY_NUMBER_ALTERATION", "selectedDataSourceOption": "gistic", "selectedGeneOption": "ERBB2"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "selectedDataSourceOption": "rna_seq_v2_mrna_median_Zscores", "selectedGeneOption": "ERBB2"}, "studyIds": ["brca_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/study/plots?id=brca_tcga_pan_can_atlas_2018&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22COPY_NUMBER_ALTERATION%22%2C%22selectedDataSourceOption%22%3A%22gistic%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna_median_Zscores%22%7D","url":"https://www.cbioportal.org/study/plots?id=brca_tcga_pan_can_atlas_2018&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22COPY_NUMBER_ALTERATION%22%2C%22selectedDataSourceOption%22%3A%22gistic%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna_median_Zscores%22%7D","data":{"studyIds":["brca_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"brca_tcga_pan_can_atlas_2018","name":"Breast Invasive Carcinoma (TCGA, PanCancer Atlas)","sampleCount":1084}],"tab":"plots","hasFilters":false,"hasPlotsConfig":true,"pageDescription":"Scatter/box plots: ERBB2 mRNA expression (y-axis) by ERBB2 CNA (x-axis)."}}
+
+═ answer (success)
+In **Breast Invasive Carcinoma (TCGA, PanCancer Atlas)** (`brca_tcga_pan_can_atlas_2018`, 1,084 total samples; sample-level counts below), **863 samples** are profiled across all three modalities for **ERBB2**: discrete copy number (GISTIC), RNA-seq mRNA expression, and RPPA protein expression.
+
+Using cBioPortal's standard thresholds — **copy number amplification** (GISTIC = 2) and **overexpression z-score > 2.0** (let me know if you prefer a different cutoff) — exact three-way concordance is **89.1% (769 / 863)** using diploid-reference mRNA z-scores, and **92.7% (800 / 863)** using all-sample mRNA z-scores.
+
+---
+
+### 1. Single-Modality Coverage & Alteration Rates (ERBB2)
+
+| Modality | Definition / Profile | Positive / Profiled | % |
+|---|---|---|---|
+| Copy number amplification | Discrete GISTIC = 2 | 123 / 1,070 | 11.5% |
+| mRNA overexpression (diploid ref) | RNA-seq z-score > 2.0 relative to diploid samples | 168 / 1,082 | 15.5% |
+| mRNA overexpression (all-sample ref) | RNA-seq z-score > 2.0 relative to all samples | 75 / 1,082 | 6.9% |
+| Protein overexpression (RPPA, primary) | RPPA z-score > 2.0 | 53 / 876 | 6.1% |
+| Protein overexpression (mass spec, subset) | Mass-spec protein z-score > 2.0 | 7 / 105 | 6.7% |
+
+---
+
+### 2. Three-Way Concordance (n = 863 Samples Profiled for CNA, mRNA, and RPPA)
+
+**Primary (diploid-reference mRNA z-score > 2.0, RPPA z-score > 2.0):**
+
+| CNA Amp | mRNA High | Protein High (RPPA) | Samples | % of 863 |
+| :---: | :---: | :---: | ---: | ---: |
+| Yes | Yes | Yes | 50 | 5.8% |
+| Yes | Yes | No | 44 | 5.1% |
+| Yes | No | No | 7 | 0.8% |
+| No | Yes | Yes | 2 | 0.2% |
+| No | Yes | No | 41 | 4.8% |
+| No | No | No | 719 | 83.3% |
+
+*(0 samples were Protein High without mRNA High.)*
+
+- **Among ERBB2-amplified samples (n = 101):** **93.1% (94 / 101)** have mRNA z-score > 2.0 and **49.5% (50 / 101)** have RPPA z-score > 2.0.
+- **Among RPPA protein-overexpressing samples (n = 52):** **96.2% (50 / 52)** are ERBB2-amplified and **100.0% (52 / 52)** have mRNA z-score > 2.0.
+- **Among mRNA-overexpressing samples (n = 137):** **68.6% (94 / 137)** are ERBB2-amplified and **38.0% (52 / 137)** have RPPA z-score > 2.0.
+
+**Sensitivity check (all-sample mRNA z-score > 2.0, RPPA z-score > 2.0, n = 863):**
+- **42 / 863 (4.9%)** are positive for all three and **758 / 863 (87.8%)** are negative for all three (**92.7%** exact agreement).
+- Under this stricter mRNA threshold, **57.4% (58 / 101)** of amplified samples are mRNA High, while **93.5% (58 / 62)** of mRNA High samples are amplified and **71.0% (44 / 62)** are RPPA Protein High (8 amplified samples are Protein High with all-sample mRNA z-score ≤ 2.0).
+
+---
+
+### 3. Pairwise Concordance & Continuous Correlations
+
+Pairwise binary agreement (all samples profiled for each pair; diploid-reference mRNA z > 2.0, RPPA z > 2.0):
+
+| Pair | Profiled (n) | Both + | First Only | Second Only | Both − | Overall Agreement |
+|---|---:|---:|---:|---:|---:|---:|
+| CNA Amp vs mRNA High | 1,068 | 112 | 10 | 53 | 893 | 94.1% (1,005 / 1,068) |
+| CNA Amp vs RPPA High | 865 | 50 | 52 | 2 | 761 | 93.8% (811 / 865) |
+| mRNA High vs RPPA High | 874 | 53 | 87 | 0 | 734 | 90.0% (787 / 874) |
+
+Continuous pairwise **Spearman rank correlations** across the 863 samples profiled for all three non-z-score assays (log2 CNA, RSEM mRNA, RPPA protein):
+- **log2 CNA vs mRNA (RSEM):** ρ = **0.665**
+- **mRNA (RSEM) vs Protein (RPPA):** ρ = **0.621**
+- **log2 CNA vs Protein (RPPA):** ρ = **0.550**
+
+---
+
+### Explore in cBioPortal
+
+- [ERBB2 OncoPrint (AMP, mRNA z > 2, RPPA z > 2 + Expression Heatmaps)](https://www.cbioportal.org/results/oncoprint?cancer_study_list=brca_tcga_pan_can_atlas_2018&gene_list=ERBB2%3A+AMP+EXP+%3E+2+PROT+%3E+2&case_set_id=brca_tcga_pan_can_atlas_2018_all&Z_SCORE_THRESHOLD=2&RPPA_SCORE_THRESHOLD=2&profileFilter=mutations%2Cgistic%2Cstructural_variants%2Crna_seq_v2_mrna_median_Zscores%2Crppa_Zscores&heatmap_track_groups=brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores%2CERBB2%3Bbrca_tcga_pan_can_atlas_2018_rppa_Zscores%2CERBB2) — Visual summary of alterations in queried genes across samples.
+- [ERBB2 Copy Number vs mRNA Expression Plot](https://www.cbioportal.org/study/plots?id=brca_tcga_pan_can_atlas_2018&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22COPY_NUMBER_ALTERATION%22%2C%22selectedDataSourceOption%22%3A%22gistic%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna_median_Zscores%22%7D) — Scatter/box plots: ERBB2 mRNA expression (y-axis) by ERBB2 CNA (x-axis).
+
+**Next steps you might consider:**
+- Re-run the three-way breakdown at a different z-score cutoff (e.g., z > 1.5) or using the mass-spectrometry proteomics subset (n = 105).
+- Stratify the discordant groups (such as the 44 AMP + mRNA-high samples without RPPA z > 2) by PAM50 `SUBTYPE` (`BRCA_Her2`, `BRCA_LumB`, etc.).

@@ -49,7 +49,9 @@ class Model:
     claude_code_id: str | None = None
     # The model's name on an OpenAI-compatible server (Ollama, vLLM) for the openai runner.
     openai_id: str | None = None
-    # The effort levels Claude Code can run the model at (claude-code runner); none: it sends the model no effort.
+    # The base model id for the Antigravity CLI (`agy`) runner (suffixed with -<effort>).
+    agy_id: str | None = None
+    # The effort levels Claude Code / agy can run the model at; none: it sends the model no effort.
     effort_levels: tuple[str, ...] = ()
 
 
@@ -98,6 +100,15 @@ MODELS = {
     ),
     "llama3.1-8b": Model("llama3.1-8b", "Llama 3.1 8B", None, LOCAL, openai_id="llama3.1:8b"),
     "qwen3.8-27b": Model("qwen3.8-27b", "Qwen3.8 27B", None, LOCAL, openai_id="qwen3.8:27b"),
+    # Antigravity CLI (`agy`) runner; local subscription, no per-token list price configured.
+    "gemini-4-neon": Model(
+        "gemini-4-neon",
+        "Gemini 4 Neon",
+        None,
+        None,
+        agy_id="gemini-4-neon",
+        effort_levels=("low", "medium", "high", "xhigh"),
+    ),
     "router": Model("router", "Handoff router", None, None),
     "unified": Model("unified", "Unified agent", None, None),
 }

@@ -1,0 +1,172 @@
+Q (gemini-4-neon): How many patients have a shallow deletion for SMARCA4 in the POG study?
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ list_studies
+{"search": "POG"}
+
+◀ result
+[{"cancer_study_identifier":"pog570_bcgsc_2020","name":"Pan-cancer Analysis of Advanced and Metastatic Tumors (BCGSC, Nature Cancer 2020)","type_of_cancer_id":"mixed","sample_count":570,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=pog570_bcgsc_2020"}]
+
+▶ read_guide
+{"uri": "cbioportal://mutation-frequency-guide"}
+
+◀ result
+null
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "sample"}
+
+◀ result
+{"error_message":"Query execution failed: HTTPDriver for https://dl96orhu96.us-east-1.aws.clickhouse.cloud:8443 received ClickHouse error code 60\n Code: 60. DB::Exception: Table cbioportal_public_librechat_green.sample does not exist. Maybe you meant cgds_public_librechat_20251209.sample?. (UNKNOWN_TABLE) (version 26.6.1.2708 (official build))\n"}
+
+▶ clickhouse_list_table_columns
+{"table": "clinical_data_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["internal_id","Int32",""],["sample_unique_id","String","Globally unique sample ID: cancer_study_identifier + \"_\" + sample.stable_id. Empty for patient-level attributes. Use this for sample filtering and joins."],["patient_unique_id","String","Globally unique patient ID: cancer_study_identifier + \"_\" + patient.stable_id. Present for both sample and patient-level attributes."],["attribute_name","LowCardinality(String)","Clinical attribute name (e.g., SAMPLE_TYPE, CANCER_TYPE, AGE, OS_MONTHS). Use with attribute_value for filtering. AGE may be floored or capped for de-identification (e.g. all children recorded as 18, or everyone 89+ recorded as 89 or 90): before age statistics check for a pile-up at the min/max, and if present compute age from DAYS_TO_BIRTH (-days / 365.25)."],["attribute_value","String","Value of the clinical attribute (String). For SAMPLE_TYPE: Primary, Metastasis, Local Recurrence, Unknown. Missing values are empty strings, so use toFloat64OrNull(attribute_value) for numeric comparisons — CAST fails on them."],["cancer_study_identifier","LowCardinality(String)",""],["type","LowCardinality(String)","Data level: \"sample\" for sample-level attributes (e.g., SAMPLE_TYPE), \"patient\" for patient-level attributes (e.g., AGE, OS_MONTHS)."]]}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT DISTINCT profile_type\nFROM genetic_alteration_derived\nWHERE cancer_study_identifier = 'pog570_bcgsc_2020'\nORDER BY profile_type"}
+
+◀ result
+{"columns":["profile_type"],"rows":[["gistic"],["rna_seq_mrna"],["rna_seq_mrna_median_all_sample_Zscores"]],"row_count":3}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT *\nFROM gene_cna_distribution_in_study(\n    study = 'pog570_bcgsc_2020',\n    gene  = 'SMARCA4'\n)"}
+
+◀ result
+{"columns":["profile_type","cna_value","cna_label","samples","profiled_samples","pct_of_profiled"],"rows":[["gistic","2","Amplified",3,570,0.5],["gistic","1","Gained",58,570,10.2],["gistic","0","Diploid",394,570,69.1],["gistic","-1","Heterozygously deleted",111,570,19.5],["gistic","-2","Homozygously deleted",4,570,0.7],["gistic","NA","NA",0,570,null]],"row_count":6}
+
+▶ clickhouse_run_select_query
+{"query": "WITH sample_patient AS (\n    SELECT DISTINCT sample_unique_id, patient_unique_id\n    FROM clinical_data_derived\n    WHERE cancer_study_identifier = 'pog570_bcgsc_2020'\n      AND sample_unique_id != ''\n)\nSELECT\n    g.alteration_value,\n    count(DISTINCT g.sample_unique_id) AS samples,\n    count(DISTINCT sp.patient_unique_id) AS patients\nFROM genetic_alteration_derived g\nLEFT JOIN sample_patient sp USING (sample_unique_id)\nWHERE g.cancer_study_identifier = 'pog570_bcgsc_2020'\n  AND g.profile_type = 'gistic'\n …"}
+
+◀ result
+{"columns":["alteration_value","samples","patients"],"rows":[["-1",111,111],["-2",4,4],["0",394,394],["1",58,58],["2",3,3]],"row_count":5}
+
+▶ clickhouse_run_select_query
+{"query": "WITH sample_ct AS (\n    SELECT DISTINCT sample_unique_id, patient_unique_id, attribute_value AS cancer_type\n    FROM clinical_data_derived\n    WHERE cancer_study_identifier = 'pog570_bcgsc_2020'\n      AND attribute_name = 'CANCER_TYPE'\n      AND sample_unique_id != ''\n)\nSELECT\n    sct.cancer_type,\n    count(DISTINCT IF(g.alteration_value = '-1', sct.patient_unique_id, NULL)) AS shallow_del_patients,\n    count(DISTINCT sct.patient_unique_id) AS profiled_patients,\n    round(shallow_del_patients * 100.0 / NULL…"}
+
+◀ result
+{"columns":["cancer_type","shallow_del_patients","profiled_patients","pct"],"rows":[["Breast Cancer",42,147,28.6],["Non-Small Cell Lung Cancer",20,61,32.8],["Pancreatic Cancer",9,43,20.9],["Colorectal Cancer",8,74,10.8],["Ovarian Cancer",5,28,17.9],["Esophagogastric Cancer",4,18,22.2],["Hepatobiliary Cancer",3,15,20.0],["Small Bowel Cancer",2,2,100.0],["Renal Cell Carcinoma",2,5,40.0],["Endometrial Cancer",2,12,16.7]],"row_count":10}
+
+▶ resolve_and_route
+{"studyIds": ["pog570_bcgsc_2020"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"pog570_bcgsc_2020","name":"Pan-cancer Analysis of Advanced and Metastatic Tumors (BCGSC, Nature Cancer 2020)","sampleCount":570,"studyViewUrl":"https://www.cbioportal.org/study?id=pog570_bcgsc_2020","metadata":{"clinicalAttributeIds":["AGE","ANALYSIS_COHORT","BIOPSY_COHORT","BIOPSY_SITE","CANCER_TYPE","CANCER_TYPE_DETAILED","GENDER","HRD_SCORE","ICI","ICI_BEST_RESPONSE","ICI_DURABLE_CLINICAL_BENEFIT","ICI_MUTATION_CATEGORY","MSI_SCORE","MUTATION_COUNT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","PRIMARY_SITE","SAMPLE_COUNT","SAMPLE_TYPE","SOMATIC_STATUS","TMB_NONSYNONYMOUS","TREATED_WITH_ICI","TREATMENT_CATEGORY","TUMOR_CONTENT","T_CELLS_CD4_MEMORY_ACTIVATED","T_CELLS_CD4_MEMORY_RESTING","T_CELLS_CD4_NAIVE","T_CELLS_CD8","T_CELLS_FOLLICULAR_HELPER","T_CELLS_GAMMA_DELTA","T_CELLS_REGULATORY_TREGS"],"molecularProfileIds":["pog570_bcgsc_2020_gistic","pog570_bcgsc_2020_mutations","pog570_bcgsc_2020_rna_seq_mrna","pog570_bcgsc_2020_rna_seq_mrna_median_all_sample_Zscores","pog570_bcgsc_2020_structural_variants"],"genericAssayProfiles":["pog570_bcgsc_2020_immune_cell_signature"],"heatmapProfileIds":["pog570_bcgsc_2020_rna_seq_mrna_median_all_sample_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","generic_assay_immune_cell_signature"]}}]}}
+
+▶ navigate_to_study_view
+{"filterJson": {"genomicDataFilters": [{"hugoGeneSymbol": "SMARCA4", "profileType": "gistic", "values": [{"value": "-1"}]}]}, "studyIds": ["pog570_bcgsc_2020"], "tab": "summary"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/study/summary?id=pog570_bcgsc_2020#filterJson=%7B%22genomicDataFilters%22%3A%5B%7B%22hugoGeneSymbol%22%3A%22SMARCA4%22%2C%22profileType%22%3A%22gistic%22%2C%22values%22%3A%5B%7B%22value%22%3A%22-1%22%7D%5D%7D%5D%7D","url":"https://www.cbioportal.org/study/summary?id=pog570_bcgsc_2020#filterJson=%7B%22genomicDataFilters%22%3A%5B%7B%22hugoGeneSymbol%22%3A%22SMARCA4%22%2C%22profileType%22%3A%22gistic%22%2C%22values%22%3A%5B%7B%22value%22%3A%22-1%22%7D%5D%7D%5D%7D","data":{"studyIds":["pog570_bcgsc_2020"],"studies":[{"studyId":"pog570_bcgsc_2020","name":"Pan-cancer Analysis of Advanced and Metastatic Tumors (BCGSC, Nature Cancer 2020)","sampleCount":570}],"tab":"summary","hasFilters":true,"hasPlotsConfig":false,"pageDescription":"Overview of all study data displayed as interactive charts summarizing available clinical and genomic data. Click within a chart to filter. Additional charts may be available in the Charts menu."}}
+
+▶ navigate_to_results_view
+{"genes": ["SMARCA4: HETLOSS"], "studyIds": ["pog570_bcgsc_2020"], "tab": "oncoprint"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/oncoprint?cancer_study_list=pog570_bcgsc_2020&gene_list=SMARCA4%3A+HETLOSS&case_set_id=pog570_bcgsc_2020_all","url":"https://www.cbioportal.org/results/oncoprint?cancer_study_list=pog570_bcgsc_2020&gene_list=SMARCA4%3A+HETLOSS&case_set_id=pog570_bcgsc_2020_all","data":{"studyIds":["pog570_bcgsc_2020"],"studies":[{"studyId":"pog570_bcgsc_2020","name":"Pan-cancer Analysis of Advanced and Metastatic Tumors (BCGSC, Nature Cancer 2020)","sampleCount":570}],"genes":["SMARCA4"],"caseSetId":"pog570_bcgsc_2020_all","pageDescription":"Visual summary of alterations in queried genes across samples."}}
+
+═ answer (success)
+In the **Pan-cancer Analysis of Advanced and Metastatic Tumors (BCGSC, Nature Cancer 2020)** study (`pog570_bcgsc_2020`, POG570), **111 patients** (**111 / 570 = 19.5%** of profiled patients) have a shallow deletion (heterozygous deletion, GISTIC = −1) in **SMARCA4**.
+
+*Counting unit:* Patients (this cohort has 1 sample per patient, so patient and sample counts are identical across all 570 discrete copy-number–profiled cases).
+
+### SMARCA4 Discrete Copy Number Distribution (n = 570 profiled patients)
+| Copy Number Status | GISTIC Value | Patients | % of Profiled |
+|---|---:|---:|---:|
+| Shallow Deletion (Heterozygous) | −1 | **111** | **19.5%** |
+| Deep Deletion (Homozygous) | −2 | 4 | 0.7% |
+| Diploid | 0 | 394 | 69.1% |
+| Gain | 1 | 58 | 10.2% |
+| Amplification | 2 | 3 | 0.5% |
+
+### Top Cancer Types Among SMARCA4 Shallow-Deletion Patients
+- **Breast Cancer:** 42 / 147 (28.6%)
+- **Non-Small Cell Lung Cancer:** 20 / 61 (32.8%)
+- **Pancreatic Cancer:** 9 / 43 (20.9%)
+- **Colorectal Cancer:** 8 / 74 (10.8%)
+- **Ovarian Cancer:** 5 / 28 (17.9%)
+- **Esophagogastric Cancer:** 4 / 18 (22.2%)
+
+### Explore in cBioPortal
+- [POG570 StudyView — Filtered to SMARCA4 Shallow Deletion](https://www.cbioportal.org/study/summary?id=pog570_bcgsc_2020#filterJson=%7B%22genomicDataFilters%22%3A%5B%7B%22hugoGeneSymbol%22%3A%22SMARCA4%22%2C%22profileType%22%3A%22gistic%22%2C%22values%22%3A%5B%7B%22value%22%3A%22-1%22%7D%5D%7D%5D%7D) — Cohort overview of the 111 patients with SMARCA4 shallow deletions and their clinical/genomic distributions.
+- [POG570 OncoPrint — SMARCA4 Shallow Deletion (`SMARCA4: HETLOSS`)](https://www.cbioportal.org/results/oncoprint?cancer_study_list=pog570_bcgsc_2020&gene_list=SMARCA4%3A+HETLOSS&case_set_id=pog570_bcgsc_2020_all) — Visual summary of SMARCA4 heterozygous deletions across all 570 samples.
+
+### Suggested Next Steps
+- Check how many of these 111 patients also carry a **SMARCA4** somatic mutation (biallelic inactivation) or inspect **SMARCA4** mRNA expression across copy-number states.
+- Compare overall survival or clinical features between **SMARCA4** shallow-deletion and diploid patients in cBioPortal's Group Comparison view.

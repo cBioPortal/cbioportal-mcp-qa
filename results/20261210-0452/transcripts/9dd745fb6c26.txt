@@ -1,0 +1,166 @@
+Q (gemini-4-neon): How does ERBB2 mRNA expression vary across different cancer types in TCGA Pan-Cancer Atlas studies?
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ clickhouse_list_table_columns
+{"table": "cancer_study_query_preferences"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["preference_name","LowCardinality(String)","Named purpose. See SELECT DISTINCT preference_name FROM cancer_study_query_preferences for what this deployment loaded."],["cancer_study_identifier","String","cancer_study.cancer_study_identifier — join key"],["notes","String","Why this study is recommended for this preference"]]}
+
+▶ clickhouse_list_table_columns
+{"table": "clinical_data_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["internal_id","Int32",""],["sample_unique_id","String","Globally unique sample ID: cancer_study_identifier + \"_\" + sample.stable_id. Empty for patient-level attributes. Use this for sample filtering and joins."],["patient_unique_id","String","Globally unique patient ID: cancer_study_identifier + \"_\" + patient.stable_id. Present for both sample and patient-level attributes."],["attribute_name","LowCardinality(String)","Clinical attribute name (e.g., SAMPLE_TYPE, CANCER_TYPE, AGE, OS_MONTHS). Use with attribute_value for filtering. AGE may be floored or capped for de-identification (e.g. all children recorded as 18, or everyone 89+ recorded as 89 or 90): before age statistics check for a pile-up at the min/max, and if present compute age from DAYS_TO_BIRTH (-days / 365.25)."],["attribute_value","String","Value of the clinical attribute (String). For SAMPLE_TYPE: Primary, Metastasis, Local Recurrence, Unknown. Missing values are empty strings, so use toFloat64OrNull(attribute_value) for numeric comparisons — CAST fails on them."],["cancer_study_identifier","LowCardinality(String)",""],["type","LowCardinality(String)","Data level: \"sample\" for sample-level attributes (e.g., SAMPLE_TYPE), \"patient\" for patient-level attributes (e.g., AGE, OS_MONTHS)."]]}
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"max_rows": 100, "query": "WITH cohort AS (\n    SELECT cancer_study_identifier\n    FROM cancer_study_query_preferences\n    WHERE preference_name = 'pan_cancer_tcga'\n),\nct AS (\n    SELECT sample_unique_id, attribute_value AS cancer_type\n    FROM clinical_data_derived\n    WHERE attribute_name = 'CANCER_TYPE'\n      AND cancer_study_identifier IN (SELECT cancer_study_identifier FROM cohort)\n)\nSELECT ct.cancer_type,\n       count() AS samples,\n       round(quantile(0.25)(log2(toFloat64OrNull(g.alteration_value) + 1)), 2) AS p25_log2_rsem,\n…"}
+
+◀ result
+{"columns":["cancer_type","samples","p25_log2_rsem","median_log2_rsem","p75_log2_rsem","p90_log2_rsem","max_log2_rsem"],"rows":[["Breast Cancer",1082,12.13,12.78,13.4,14.75,18.54],["Bladder Cancer",407,11.95,12.88,13.57,14.28,18.23],["Esophagogastric Cancer",593,11.42,12.02,12.61,13.75,18.66],["Renal Non-Clear Cell Carcinoma",348,12.15,12.63,13.05,13.38,14.61],["Endometrial Cancer",584,11.79,12.24,12.7,13.36,18.45],["Thyroid Cancer",498,12.41,12.71,13.03,13.28,13.91],["Non-Small Cell Lung Cancer",994,11.33,11.96,12.67,13.23,18.09],["Cervical Cancer",294,11.68,12.15,12.57,13.22,18.72],["Prostate Cancer",493,12.15,12.43,12.76,13.03,16.76],["Pancreatic Cancer",177,11.74,12.29,12.63,12.99,17.83],["Cholangiocarcinoma",36,11.7,12.42,12.72,12.96,13.29],["Colorectal Cancer",592,11.83,12.2,12.57,12.9,18.97],["Ovarian Epithelial Tumor",300,11.62,11.98,12.48,12.8,18.1],["Non-Seminomatous Germ Cell Tumor",86,11.14,11.57,12.2,12.63,13.58],["Head and Neck Cancer",515,11.21,11.69,12.11,12.46,17.9],["Hepatobiliary Cancer",366,10.02,11.12,11.93,12.42,14.17],["Pleural Mesothelioma",87,11.02,11.4,11.92,12.34,12.85],["Renal Clear Cell Carcinoma",510,10.89,11.32,11.72,12.12,13.09],["Ocular Melanoma",80,10.47,10.73,11.21,11.76,12.49],["Sarcoma",253,9.81,10.43,10.92,11.54,13.19],["Thymic Epithelial Tumor",119,8.45,9.64,10.7,11.48,13.02],["Melanoma",443,9.65,10.39,10.92,11.39,13.03],["Glioblastoma",160,9.26,10.18,10.78,11.21,12.35],["Seminoma",63,9.69,10.01,10.34,10.57,12.27],["Glioma",514,9.05,9.32,9.66,10.37,12.34],["Miscellaneous Neuroepithelial Tumor",31,8.19,8.51,9.06,9.48,9.95],["Adrenocortical Carcinoma",78,6.69,7.38,8.21,9.13,10.63],["Mature B-Cell Neoplasms",48,7.52,7.87,8.14,8.78,11.53],["Pheochromocytoma",147,7.42,7.75,8.22,8.71,9.96],["Leukemia",173,5.48,6.14,6.72,7.34,8.25]],"row_count":30}
+
+▶ clickhouse_run_select_query
+{"max_rows": 100, "query": "SELECT cancer_study_identifier\nFROM cancer_study_query_preferences\nWHERE preference_name = 'pan_cancer_tcga'\nORDER BY cancer_study_identifier"}
+
+◀ result
+{"columns":["cancer_study_identifier"],"rows":[["acc_tcga_pan_can_atlas_2018"],["blca_tcga_pan_can_atlas_2018"],["brca_tcga_pan_can_atlas_2018"],["cesc_tcga_pan_can_atlas_2018"],["chol_tcga_pan_can_atlas_2018"],["coadread_tcga_pan_can_atlas_2018"],["dlbc_tcga_pan_can_atlas_2018"],["esca_tcga_pan_can_atlas_2018"],["gbm_tcga_pan_can_atlas_2018"],["hnsc_tcga_pan_can_atlas_2018"],["kich_tcga_pan_can_atlas_2018"],["kirc_tcga_pan_can_atlas_2018"],["kirp_tcga_pan_can_atlas_2018"],["laml_tcga_pan_can_atlas_2018"],["lgg_tcga_pan_can_atlas_2018"],["lihc_tcga_pan_can_atlas_2018"],["luad_tcga_pan_can_atlas_2018"],["lusc_tcga_pan_can_atlas_2018"],["meso_tcga_pan_can_atlas_2018"],["ov_tcga_pan_can_atlas_2018"],["paad_tcga_pan_can_atlas_2018"],["pcpg_tcga_pan_can_atlas_2018"],["prad_tcga_pan_can_atlas_2018"],["sarc_tcga_pan_can_atlas_2018"],["skcm_tcga_pan_can_atlas_2018"],["stad_tcga_pan_can_atlas_2018"],["tgct_tcga_pan_can_atlas_2018"],["thca_tcga_pan_can_atlas_2018"],["thym_tcga_pan_can_atlas_2018"],["ucec_tcga_pan_can_atlas_2018"],["ucs_tcga_pan_can_atlas_2018"],["uvm_tcga_pan_can_atlas_2018"]],"row_count":32}
+
+▶ resolve_and_route
+{"studyIds": ["acc_tcga_pan_can_atlas_2018", "blca_tcga_pan_can_atlas_2018", "brca_tcga_pan_can_atlas_2018", "cesc_tcga_pan_can_atlas_2018", "chol_tcga_pan_can_atlas_2018", "coadread_tcga_pan_can_atlas_2018", "dlbc_tcga_pan_can_atlas_2018", "esca_tcga_pan_can_atlas_2018", "gbm_tcga_pan_can_atlas_2018", "hnsc_tcga_pan_can_atlas_2018", "kich_tcga_pan_can_atlas_2018", "kirc_tcga_pan_can_atlas_2018", "kirp_tcga_pan_can_atlas_2018", "laml_tcga_pan_can_atlas_2018", "lgg_tcga_pan_can_atlas_2018", "lihc_tcga_pan_can_atlas_2018", "luad_tcga_pan_can_atlas_2018", "lusc_tcga_pan_can_atlas_2018", "meso_tcga_pan_can_atlas_2018", "ov_tcga_pan_can_atlas_2018", "paad_tcga_pan_can_atlas_2018", "pcpg_tcga_pan_can_atlas_2018", "prad_tcga_pan_can_atlas_2018", "sarc_tcga_pan_can_atlas_2018", "skcm_tcga_pan_can_atlas_2018", "stad_tcga_pan_can_atlas_2018", "tgct_tcga_pan_can_atlas_2018", "thca_tcga_pan_can_atlas_2018", "thym_tcga_pan_can_atlas_2018", "ucec_tcga_pan_can_atlas_2018", "ucs_tcga_pan_can_atlas_2018", "uvm_tcga_pan_can_atlas_2018"]}
+
+◀ result
+null
+
+▶ navigate_to_results_view
+{"genes": ["ERBB2"], "plotsHorzSelection": {"dataType": "clinical_attribute", "selectedDataSourceOption": "CANCER_TYPE"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "logScale": "true", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "ERBB2"}, "studyIds": ["acc_tcga_pan_can_atlas_2018", "blca_tcga_pan_can_atlas_2018", "brca_tcga_pan_can_atlas_2018", "cesc_tcga_pan_can_atlas_2018", "chol_tcga_pan_can_atlas_2018", "coadread_tcga_pan_can_atlas_2018", "dlbc_tcga_pan_can_atlas_2018", "esca_tcga_pan_can_atlas_2018", "gbm_tcga_pan_can_atlas_2018", "hnsc_tcga_pan_can_atlas_2018", "kich_tcga_pan_can_atlas_2018", "kirc_tcga_pan_can_atlas_2018", "kirp_tcga_pan_can_atlas_2018", "laml_tcga_pan_can_atlas_2018", "lgg_tcga_pan_can_atlas_2018", "lihc_tcga_pan_can_atlas_2018", "luad_tcga_pan_can_atlas_2018", "lusc_tcga_pan_can_atlas_2018", "meso_tcga_pan_can_atlas_2018", "ov_tcga_pan_can_atlas_2018", "paad_tcga_pan_can_atlas_2018", "pcpg_tcga_pan_can_atlas_2018", "prad_tcga_pan_can_atlas_2018", "sarc_tcga_pan_can_atlas_2018", "skcm_tcga_pan_can_atlas_2018", "stad_tcga_pan_can_atlas_2018", "tgct_tcga_pan_can_atlas_2018", "thca_tcga_pan_can_atlas_2018", "thym_tcga_pan_can_atlas_2018", "ucec_tcga_pan_can_atlas_2018", "ucs_tcga_pan_can_atlas_2018", "uvm_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=ERBB2&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","url":"https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=ERBB2&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","data":{"studyIds":["acc_tcga_pan_can_atlas_2018","blca_tcga_pan_can_atlas_2018","brca_tcga_pan_can_atlas_2018","cesc_tcga_pan_can_atlas_2018","chol_tcga_pan_can_at … (4800 more chars)
+
+═ answer (success)
+Across the **32 TCGA Pan-Cancer Atlas studies** (**10,071 mRNA-profiled samples** spanning **30 cancer types**), **ERBB2** mRNA expression varies by more than 6 log2 units (~100-fold) between the highest-expressing epithelial tumors and the lowest-expressing hematologic, endocrine, and neural tumors.
+
+Values below use batch-normalized RSEM mRNA expression transformed as $\log_2(\text{RSEM} + 1)$ rather than per-study Z-scores, since Z-scores are centered within each study and remove between-cancer-type differences. *(Note: sample counts are aggregated at the sample level across 32 studies; study-prefixed sample IDs are not guaranteed biological-sample identifiers across studies, though the TCGA Pan-Cancer Atlas cohorts are non-overlapping across cancer types.)*
+
+### Key Patterns
+- **Highest upper-tail expression (90th percentile):** **Breast Cancer** ranks highest at the 90th percentile (p90 = 14.75, median = 12.78; $n = 1{,}082$), followed by **Bladder Cancer** (p90 = 14.28, median = 12.88; $n = 407$) and **Esophagogastric Cancer** (p90 = 13.75, median = 12.02; $n = 593$).
+- **Highest median expression:** **Bladder Cancer** (12.88), **Breast Cancer** (12.78), **Thyroid Cancer** (12.71), and **Renal Non-Clear Cell Carcinoma** (12.63).
+- **Strong upper tails:** Several carcinomas—including Breast, Bladder, Esophagogastric, Endometrial, Non-Small Cell Lung, Cervical, Colorectal, Ovarian, Head and Neck, and Pancreatic—reach maximum $\log_2(\text{RSEM} + 1)$ values between 17.8 and 19.0, indicating subsets of very high-expressing tumors.
+- **Lowest expression:** **Leukemia** (median = 6.14, p90 = 7.34; $n = 173$), **Adrenocortical Carcinoma** (median = 7.38; $n = 78$), **Pheochromocytoma** (median = 7.75; $n = 147$), **Mature B-Cell Neoplasms** (median = 7.87; $n = 48$), and CNS/neuroepithelial tumors (Miscellaneous Neuroepithelial Tumor, Glioma, Glioblastoma; medians 8.51–10.18).
+
+### ERBB2 mRNA Expression by Cancer Type (TCGA Pan-Cancer Atlas)
+Ordered by 90th percentile $\log_2(\text{RSEM} + 1)$:
+
+| Cancer Type | Profiled Samples | P25 | Median | P75 | P90 | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| Breast Cancer | 1,082 | 12.13 | 12.78 | 13.40 | 14.75 | 18.54 |
+| Bladder Cancer | 407 | 11.95 | 12.88 | 13.57 | 14.28 | 18.23 |
+| Esophagogastric Cancer | 593 | 11.42 | 12.02 | 12.61 | 13.75 | 18.66 |
+| Renal Non-Clear Cell Carcinoma | 348 | 12.15 | 12.63 | 13.05 | 13.38 | 14.61 |
+| Endometrial Cancer | 584 | 11.79 | 12.24 | 12.70 | 13.36 | 18.45 |
+| Thyroid Cancer | 498 | 12.41 | 12.71 | 13.03 | 13.28 | 13.91 |
+| Non-Small Cell Lung Cancer | 994 | 11.33 | 11.96 | 12.67 | 13.23 | 18.09 |
+| Cervical Cancer | 294 | 11.68 | 12.15 | 12.57 | 13.22 | 18.72 |
+| Prostate Cancer | 493 | 12.15 | 12.43 | 12.76 | 13.03 | 16.76 |
+| Pancreatic Cancer | 177 | 11.74 | 12.29 | 12.63 | 12.99 | 17.83 |
+| Cholangiocarcinoma | 36 | 11.70 | 12.42 | 12.72 | 12.96 | 13.29 |
+| Colorectal Cancer | 592 | 11.83 | 12.20 | 12.57 | 12.90 | 18.97 |
+| Ovarian Epithelial Tumor | 300 | 11.62 | 11.98 | 12.48 | 12.80 | 18.10 |
+| Non-Seminomatous Germ Cell Tumor | 86 | 11.14 | 11.57 | 12.20 | 12.63 | 13.58 |
+| Head and Neck Cancer | 515 | 11.21 | 11.69 | 12.11 | 12.46 | 17.90 |
+| Hepatobiliary Cancer | 366 | 10.02 | 11.12 | 11.93 | 12.42 | 14.17 |
+| Pleural Mesothelioma | 87 | 11.02 | 11.40 | 11.92 | 12.34 | 12.85 |
+| Renal Clear Cell Carcinoma | 510 | 10.89 | 11.32 | 11.72 | 12.12 | 13.09 |
+| Ocular Melanoma | 80 | 10.47 | 10.73 | 11.21 | 11.76 | 12.49 |
+| Sarcoma | 253 | 9.81 | 10.43 | 10.92 | 11.54 | 13.19 |
+| Thymic Epithelial Tumor | 119 | 8.45 | 9.64 | 10.70 | 11.48 | 13.02 |
+| Melanoma | 443 | 9.65 | 10.39 | 10.92 | 11.39 | 13.03 |
+| Glioblastoma | 160 | 9.26 | 10.18 | 10.78 | 11.21 | 12.35 |
+| Seminoma | 63 | 9.69 | 10.01 | 10.34 | 10.57 | 12.27 |
+| Glioma | 514 | 9.05 | 9.32 | 9.66 | 10.37 | 12.34 |
+| Miscellaneous Neuroepithelial Tumor | 31 | 8.19 | 8.51 | 9.06 | 9.48 | 9.95 |
+| Adrenocortical Carcinoma | 78 | 6.69 | 7.38 | 8.21 | 9.13 | 10.63 |
+| Mature B-Cell Neoplasms | 48 | 7.52 | 7.87 | 8.14 | 8.78 | 11.53 |
+| Pheochromocytoma | 147 | 7.42 | 7.75 | 8.22 | 8.71 | 9.96 |
+| Leukemia | 173 | 5.48 | 6.14 | 6.72 | 7.34 | 8.25 |
+
+### Explore in cBioPortal
+- [ERBB2 mRNA Expression Across TCGA Pan-Cancer Atlas Studies (Plots Tab)](https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=ERBB2&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D) — Scatter/box plots: ERBB2 mRNA expression (y-axis) by cancer type (x-axis).
+
+### Next Steps
+- Compare **ERBB2** mRNA expression against **ERBB2** copy-number status (amplification vs. diploid) in Breast, Bladder, or Esophagogastric cancer.
+- Retrieve **ERBB2** amplification and mutation frequencies across TCGA Pan-Cancer Atlas cancer types to see how genomic alterations align with the upper expression tails.

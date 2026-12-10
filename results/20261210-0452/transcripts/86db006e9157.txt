@@ -1,0 +1,164 @@
+Q (gemini-4-neon): In TCGA lower grade glioma, show me IDH1 mRNA expression by IDH1 mutation status.
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ list_studies
+{"search": "TCGA lower grade glioma"}
+
+◀ result
+[{"cancer_study_identifier":"lgg_tcga","name":"Brain Lower Grade Glioma (TCGA, Firehose Legacy)","type_of_cancer_id":"difg","sample_count":530,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=lgg_tcga"},{"cancer_study_identifier":"lgg_tcga_pan_can_atlas_2018","name":"Brain Lower Grade Glioma (TCGA, PanCancer Atlas)","type_of_cancer_id":"difg","sample_count":514,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=lgg_tcga_pan_can_atlas_2018"}]
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "genomic_event_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["hugo_gene_symbol","String","HUGO gene symbol (e.g., TP53, KRAS, BRAF). Use for gene-specific queries."],["entrez_gene_id","Int32",""],["gene_panel_stable_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_stable_id","LowCardinality(String)",""],["variant_type","LowCardinality(String)","Type of genomic event: \"mutation\" for SNVs/indels, \"cna\" for copy number alterations, \"structural_variant\" for SVs. Always filter by this."],["mutation_variant","String","Protein change notation (e.g., p.V600E, p.R175H). Use for specific variant queries. \"NA\" for non-mutation events."],["mutation_type","LowCardinality(String)",""],["mutation_status","LowCardinality(String)","For mutations: Somatic, Germline, UNKNOWN, or UNCALLED. Filter mutation_status != \"UNCALLED\" to exclude uncertain calls. Include all other statuses."],["driver_filter","LowCardinality(String)",""],["driver_filter_annotation","String",""],["driver_tiers_filter","LowCardinality(String)",""],["driver_tiers_filter_annotation","String",""],["cna_alteration","Nullable(Int8)","Copy number alteration: only 2 = amplification (AMP) and -2 = deep deletion (HOMDEL) are stored. Shallow deletion (-1), diploid (0) and gain (1) are not in this table; query genetic_alteration_derived WHERE profile_type = 'gistic' (alteration_value is a String, e.g. '-1'). NULL for non-CNA events."],["cna_cytoband","String",""],["sv_event_info","String",""],["patient_unique_id","String",""],["off_panel","Bool","Boolean: 1 = mutation outside gene panel coverage (off-panel), 0 = within panel (on-panel). Filter off_panel = 0 for reliable frequency calculations."]]}
+
+▶ read_guide
+{"uri": "cbioportal://mutation-frequency-guide"}
+
+◀ result
+null
+
+▶ resolve_and_route
+{"studyIds": ["lgg_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"lgg_tcga_pan_can_atlas_2018","name":"Brain Lower Grade Glioma (TCGA, PanCancer Atlas)","sampleCount":514,"studyViewUrl":"https://www.cbioportal.org/study?id=lgg_tcga_pan_can_atlas_2018","metadata":{"clinicalAttributeIds":["AGE","AJCC_PATHOLOGIC_TUMOR_STAGE","AJCC_STAGING_EDITION","ANEUPLOIDY_SCORE","BUFFA_HYPOXIA_SCORE","CANCER_TYPE","CANCER_TYPE_ACRONYM","CANCER_TYPE_DETAILED","DAYS_LAST_FOLLOWUP","DAYS_TO_BIRTH","DAYS_TO_INITIAL_PATHOLOGIC_DIAGNOSIS","DFS_MONTHS","DFS_STATUS","DSS_MONTHS","DSS_STATUS","ETHNICITY","FORM_COMPLETION_DATE","FRACTION_GENOME_ALTERED","GENETIC_ANCESTRY_LABEL","GRADE","HISTORY_NEOADJUVANT_TRTYN","ICD_10","ICD_O_3_HISTOLOGY","ICD_O_3_SITE","INFORMED_CONSENT_VERIFIED","IN_PANCANPATHWAYS_FREEZE","MSI_SCORE_MANTIS","MSI_SENSOR_SCORE","MUTATION_COUNT","NEW_TUMOR_EVENT_AFTER_INITIAL_TREATMENT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","OTHER_PATIENT_ID","PATH_M_STAGE","PATH_N_STAGE","PATH_T_STAGE","PERSON_NEOPLASM_CANCER_STATUS","PFS_MONTHS","PFS_STATUS","PRIMARY_LYMPH_NODE_PRESENTATION_ASSESSMENT","PRIOR_DX","RACE","RADIATION_THERAPY","RAGNUM_HYPOXIA_SCORE","SAMPLE_COUNT","SAMPLE_TYPE","SEX","SOMATIC_STATUS","SUBTYPE","TBL_SCORE","TISSUE_PROSPECTIVE_COLLECTION_INDICATOR","TISSUE_RETROSPECTIVE_COLLECTION_INDICATOR","TISSUE_SOURCE_SITE","TISSUE_SOURCE_SITE_CODE","TMB_NONSYNONYMOUS","TUMOR_TISSUE_SITE","TUMOR_TYPE","WEIGHT","WINTER_HYPOXIA_SCORE"],"molecularProfileIds":["lgg_tcga_pan_can_atlas_2018_gistic","lgg_tcga_pan_can_atlas_2018_log2CNA","lgg_tcga_pan_can_atlas_2018_mutations","lgg_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","lgg_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","lgg_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","lgg_tcga_pan_can_atlas_2018_rppa","lgg_tcga_pan_can_atlas_2018_rppa_Zscores","lgg_tcga_pan_can_atlas_2018_structural_variants"],"genericAssayProfiles":["lgg_tcga_pan_can_atlas_2018_armlevel_cna","lgg_tcga_pan_can_atlas_2018_genetic_ancestry","lgg_tcga_pan_can_atlas_2018_methylation_hm27_hm450_merge","lgg_tcga_pan_can_atlas_2018_methylation_hm450"],"heatmapProfileIds":["lgg_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","lgg_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","lgg_tcga_pan_can_atlas_2018_rppa_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","protein","generic_assay_armlevel_cna","generic_assay_genetic_ancestry","generic_assay_methylation"]}}]}}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT DISTINCT profile_type\nFROM genetic_alteration_derived\nWHERE cancer_study_identifier = 'lgg_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'IDH1'\nORDER BY profile_type"}
+
+◀ result
+{"columns":["profile_type"],"rows":[["gistic"],["log2CNA"],["rna_seq_v2_mrna"],["rna_seq_v2_mrna_median_Zscores"],["rna_seq_v2_mrna_median_all_sample_Zscores"]],"row_count":5}
+
+▶ get_alteration_frequency
+{"alteration_type": "mutation", "gene": "IDH1", "study_id": "lgg_tcga_pan_can_atlas_2018"}
+
+◀ result
+{"gene":"IDH1","study_id":"lgg_tcga_pan_can_atlas_2018","columns":["alteration_type","altered_samples","profiled_samples","frequency_pct"],"rows":[["mutation",395,514,76.8]],"provenance":"numerator: distinct samples with the alteration (off-panel calls, UNCALLED mutations and UNCALLED SVs excluded); denominator: distinct samples profiled for this gene (gene on the sample's panel, or WES = all genes); CNA denominator: discrete CNA profiles only","source":"live"}
+
+▶ clickhouse_run_select_query
+{"query": "WITH profiled_mut AS (\n    SELECT DISTINCT sample_unique_id\n    FROM (\n        SELECT sample_unique_id\n        FROM mutation_panel_gene_coverage\n        WHERE cancer_study_identifier = 'lgg_tcga_pan_can_atlas_2018'\n          AND hugo_gene_symbol = 'IDH1'\n        UNION ALL\n        SELECT sample_unique_id\n        FROM mutation_wes_coverage\n        WHERE cancer_study_identifier = 'lgg_tcga_pan_can_atlas_2018'\n    )\n),\nidh1_mut AS (\n    SELECT DISTINCT sample_unique_id\n    FROM genomic_event_derived\n    WHERE c…"}
+
+◀ result
+{"columns":["profile_type","idh1_status","n_samples","mean_val","median_val","q25_val","q75_val","min_val","max_val"],"rows":[["rna_seq_v2_mrna","IDH1-mutated",395,1679.23,1585.31,1300.86,1996.37,349.91,3725.17],["rna_seq_v2_mrna","IDH1-not-mutated",119,1893.68,1816.67,1135.1,2458.6,321.29,5411.17],["rna_seq_v2_mrna_median_all_sample_Zscores","IDH1-mutated",395,-0.01,-0.01,-0.48,0.54,-3.6,2.02],["rna_seq_v2_mrna_median_all_sample_Zscores","IDH1-not-mutated",119,0.04,0.31,-0.8,1.03,-3.8,2.91]],"row_count":4}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT mutation_status, mutation_variant, count(DISTINCT sample_unique_id) AS n_samples\nFROM genomic_event_derived\nWHERE cancer_study_identifier = 'lgg_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'IDH1'\n  AND variant_type = 'mutation'\n  AND off_panel = 0\nGROUP BY mutation_status, mutation_variant\nORDER BY n_samples DESC"}
+
+◀ result
+{"columns":["mutation_status","mutation_variant","n_samples"],"rows":[[".","R132H",358],[".","R132C",17],[".","R132G",11],[".","R132S",9]],"row_count":4}
+
+▶ navigate_to_results_view
+{"genes": ["IDH1"], "plotsHorzSelection": {"dataType": "MUTATION_EXTENDED", "mutationCountBy": "MutatedVsWildType", "selectedDataSourceOption": "mutations", "selectedGeneOption": "IDH1"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "IDH1"}, "studyIds": ["lgg_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/plots?cancer_study_list=lgg_tcga_pan_can_atlas_2018&gene_list=IDH1&case_set_id=lgg_tcga_pan_can_atlas_2018_all&plots_horz_selection=%7B%22selectedGeneOption%22%3A%223417%22%2C%22dataType%22%3A%22MUTATION_EXTENDED%22%2C%22selectedDataSourceOption%22%3A%22mutations%22%2C%22mutationCountBy%22%3A%22MutatedVsWildType%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%223417%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%7D","url":"https://www.cbioportal.org/results/plots?cancer_study_list=lgg_tcga_pan_can_atlas_2018&gene_list=IDH1&case_set_id=lgg_tcga_pan_can_atlas_2018_all&plots_horz_selection=%7B%22selectedGeneOption%22%3A%223417%22%2C%22dataType%22%3A%22MUTATION_EXTENDED%22%2C%22selectedDataSourceOption%22%3A%22mutations%22%2C%22mutationCountBy%22%3A%22MutatedVsWildType%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%223417%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%7D","data":{"studyIds":["lgg_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"lgg_tcga_pan_can_atlas_2018","name":"Brain Lower Grade Glioma (TCGA, PanCancer Atlas)","sampleCount":514}],"genes":["IDH1"],"caseSetId":"lgg_tcga_pan_can_atlas_2018_all","pageDescription":"Scatter/box plots: IDH1 mRNA expression (y-axis) by IDH1 mutation (x-axis)."}}
+
+═ answer (success)
+### IDH1 mRNA Expression by IDH1 Mutation Status
+
+**Cohort:** [Brain Lower Grade Glioma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=lgg_tcga_pan_can_atlas_2018) (`lgg_tcga_pan_can_atlas_2018`; sample-level counts). All **514/514** samples are profiled for both *IDH1* mutations and mRNA expression: **395/514 (76.8%)** carry an *IDH1* mutation and **119/514 (23.2%)** have no *IDH1* mutation found (copy-number and structural variants were not evaluated here).
+
+#### mRNA Expression Summary (RSEM, Batch-Normalized)
+
+| *IDH1* Mutation Status | Samples | Median | Mean | IQR (Q25–Q75) | Min–Max |
+|---|---:|---:|---:|---:|---:|
+| *IDH1*-mutated | 395 (76.8%) | 1,585.31 | 1,679.23 | 1,300.86–1,996.37 | 349.91–3,725.17 |
+| No *IDH1* mutation found | 119 (23.2%) | 1,816.67 | 1,893.68 | 1,135.10–2,458.60 | 321.29–5,411.17 |
+
+#### mRNA Expression Summary (z-Scores Relative to All Samples)
+
+| *IDH1* Mutation Status | Samples | Median | Mean | IQR (Q25–Q75) | Min–Max |
+|---|---:|---:|---:|---:|---:|
+| *IDH1*-mutated | 395 (76.8%) | −0.01 | −0.01 | −0.48 to 0.54 | −3.60 to 2.02 |
+| No *IDH1* mutation found | 119 (23.2%) | 0.31 | 0.04 | −0.80 to 1.03 | −3.80 to 2.91 |
+
+- **Direction:** Median and mean *IDH1* mRNA expression are lower in *IDH1*-mutated samples than in samples with no *IDH1* mutation found, with substantial overlap in their distributions. Formal significance testing (e.g., Mann–Whitney U / Wilcoxon rank-sum test) is not computed here and can be performed via cBioPortal's Comparison tab or in R/Python.
+- **Variant breakdown:** All 395 *IDH1*-mutated samples carry codon R132 variants: **R132H** (358), **R132C** (17), **R132G** (11), and **R132S** (9). (Variant origin is not explicitly labeled as somatic vs. germline in this study's mutation records.)
+- **Alternative TCGA cohort:** [Brain Lower Grade Glioma (TCGA, Firehose Legacy)](https://www.cbioportal.org/study/summary?id=lgg_tcga) (530 samples) is also available.
+
+---
+
+### Interactive Visualization
+
+- [IDH1 mRNA Expression vs. IDH1 Mutation Status (Plots Tab)](https://www.cbioportal.org/results/plots?cancer_study_list=lgg_tcga_pan_can_atlas_2018&gene_list=IDH1&case_set_id=lgg_tcga_pan_can_atlas_2018_all&plots_horz_selection=%7B%22selectedGeneOption%22%3A%223417%22%2C%22dataType%22%3A%22MUTATION_EXTENDED%22%2C%22selectedDataSourceOption%22%3A%22mutations%22%2C%22mutationCountBy%22%3A%22MutatedVsWildType%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%223417%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%7D) — Scatter/box plots: IDH1 mRNA expression (y-axis) by IDH1 mutation (x-axis).
+
+### Follow-Up Options
+- Compare *IDH1* mRNA expression across specific R132 alleles (R132H vs. R132C/G/S) or by molecular subtype (e.g., IDH-mutant with vs. without 1p/19q codeletion).
+- Open the mRNA enrichment comparison tab to see which other genes are differentially expressed between *IDH1*-mutated and non-mutated LGG samples.
+- Repeat this breakdown in the combined TCGA LGG+GBM cohort or the Firehose Legacy LGG study.

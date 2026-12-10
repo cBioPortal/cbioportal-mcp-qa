@@ -1,0 +1,239 @@
+Q (gemini-4-neon): Help me rank TCGA cancer studies based on median CD3 expression
+
+▶ read_guide
+{"uri": "cbioportal://gene-resolution-guide"}
+
+◀ result
+# Gene Resolution Guide
+
+Use this guide before querying gene expression, mutation, copy-number, methylation, or structural-variant data when the user's gene term may be ambiguous.
+
+## Routing Triggers
+
+Read this guide when the user mentions:
+
+- a gene family shorthand: `CD3`, `HLA`, `KRT`, `MUC`, `MT-`, `IGH`, `IGK`, `IGL`
+- a marker name that may refer to multiple genes or proteins
+- a gene alias, old symbol, or informal name
+- a wildcard-like term such as "all CD3 genes"
+
+These examples are not exhaustive. Apply this guide to any gene term that may resolve to multiple symbols, aliases, paralogs, family members, or marker genes.
+
+## Core Rule
+
+Do not silently aggregate multiple genes when the user names an ambiguous symbol. Either ask for clarification or choose a clearly standard marker and state the choice.
+
+For example, "CD3 expression" can refer to `CD3D`, `CD3E`, or `CD3G`; in many immune-marker contexts `CD3E` is the standard marker, but the agent must not average all CD3 genes unless the user asks for a combined signature.
+
+## Gene Discovery Query
+
+After validating the gene table exists, search exact symbols first, then prefix/alias-like matches:
+
+```sql
+SELECT
+    hugo_gene_symbol,
+    entrez_gene_id
+FROM gene
+WHERE upper(hugo_gene_symbol) = upper('CD3')
+   OR upper(hugo_gene_symbol) LIKE upper('CD3%')
+ORDER BY hugo_gene_symbol
+LIMIT 50;
+```
+
+If aliases are available in this deployment, inspect the relevant alias table before assuming no match. If no alias table exists, state that alias resolution is limited to available gene symbols.
+
+## Answer Pattern
+
+If multiple plausible genes are found:
+
+> "CD3" is ambiguous in cBioPortal gene-symbol terms. I found `CD3D`, `CD3E`, and `CD3G`. Did you mean `CD3E` as a T-cell marker, or should I analyze all three separately?
+
+If the user clearly asks for a combined family/signature:
+
+- report each gene separately by default
+- only compute an average/signature if the user explicitly requests it
+- state exactly how the combined value was calculated
+
+## Do Not
+
+- Do not average multiple genes into one expression value without explicit permission.
+- Do not rewrite an ambiguous symbol to a single gene without telling the user.
+- Do not treat a prefix match as a validated gene symbol.
+
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ clickhouse_list_table_columns
+{"table": "gene"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["entrez_gene_id","Int64",""],["hugo_gene_symbol","String",""],["genetic_entity_id","Int64",""],["type","Nullable(String)",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "cancer_study_query_preferences"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["preference_name","LowCardinality(String)","Named purpose. See SELECT DISTINCT preference_name FROM cancer_study_query_preferences for what this deployment loaded."],["cancer_study_identifier","String","cancer_study.cancer_study_identifier — join key"],["notes","String","Why this study is recommended for this preference"]]}
+
+▶ clickhouse_list_table_columns
+{"table": "cancer_study"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["cancer_study_id","Int64","Internal numeric ID. Prefer cancer_study_identifier for queries as it is more readable and stable."],["cancer_study_identifier","Nullable(String)","Stable string identifier for the study (e.g., \"msk_chord_2024\", \"brca_tcga\"). Use this for filtering, not cancer_study_id."],["type_of_cancer_id","String",""],["name","String","Full descriptive name of the study (e.g., \"MSK-CHORD (MSK, Nature 2024)\")."],["description","String",""],["public","Int32",""],["pmid","Nullable(String)",""],["citation","Nullable(String)",""],["groups","Nullable(String)",""],["status","Nullable(Int64)",""],["import_date","Nullable(DateTime64(6))",""],["reference_genome_id","Nullable(Int64)",""],["sample_count","UInt32","Samples in the study (members of <study>_all), as shown in the portal study list. Precomputed daily at LLM-prep time."],["mutation_sample_count","UInt32","Samples profiled for mutations (<study>_sequenced) — portal \"Data type\" filter: \"Mutations\". 0 = no mutation data."],["cna_sample_count","UInt32","Samples profiled for copy-number alterations (<study>_cna) — \"CNA\". 0 = no CNA data."],["structural_variant_sample_count","UInt32","Distinct samples with at least one structural variant (fusions etc.). 0 = none."],["rna_seq_sample_count","UInt32","Samples with RNA-Seq expression (<study>_rna_seq_v2_mrna) — \"RNA-Seq\"."],["mrna_microarray_sample_count","UInt32","Samples with microarray mRNA expression (<study>_mrna) — \"RNA (microarray)\"."],["mirna_sample_count","UInt32","Samples with microRNA expression (<study>_microrna) — \"miRNA\"."],["rppa_sample_count","UInt32","Samples with RPPA protein levels (<study>_rppa) — \"RPPA\"."],["mass_spectrometry_sample_count","UInt32","Samples with mass-spectrometry protein quantification (<study>_protein_quantification) — \"Protein Mass-Spectrometry\"."],["treatment_patient_count","UInt32","PATIENTS (not samples) with treatment clinical events — \"Treatment\". 0 = no treatment data."],["resource_sample_counts","Map(String, UInt32)","Samples with each linked resource, keyed by display name: imaging and pathology such as 'Slide Microscopy', 'Computed Tomography', 'Magnetic Resonance', 'H&E Slide', 'MxIF Image'. Query with mapKeys(resource_sample_counts) or resource_sample_counts['Slide Microscopy'] > 0."],["mrna_expression_sample_count","UInt32","Samples in any mRNA expression profile (RNA-Seq, microarray, TPM, z-scores; from sample_profile). Use this for \"does the study have expression data\" — rna_seq_sample_count and mrna_microarray_sample_count only count the <study>_rna_seq_v2_mrna / <study>_mrna lists and are 0 for many GDC, iAtlas and other studies."]]}
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    hugo_gene_symbol,\n    entrez_gene_id\nFROM gene\nWHERE upper(hugo_gene_symbol) = 'CD3'\n   OR upper(hugo_gene_symbol) LIKE 'CD3%'\nORDER BY hugo_gene_symbol\nLIMIT 50"}
+
+◀ result
+{"columns":["hugo_gene_symbol","entrez_gene_id"],"rows":[["CD300A",11314],["CD300C",10871],["CD300E",342510],["CD300H",100130520],["CD300LB",124599],["CD300LD",100131439],["CD300LD-AS1",146723],["CD300LF",146722],["CD300LG",146894],["CD302",9936],["CD320",51293],["CD33",945],["CD34",947],["CD36",948],["CD37",951],["CD38",952],["CD38-AS1",143433680],["CD3D",915],["CD3E",916],["CD3G",917]],"row_count":20}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    p.cancer_study_identifier,\n    cs.name,\n    cs.sample_count,\n    cs.rna_seq_sample_count,\n    cs.mrna_expression_sample_count\nFROM cancer_study_query_preferences p\nJOIN cancer_study cs ON p.cancer_study_identifier = cs.cancer_study_identifier\nWHERE p.preference_name = 'pan_cancer_tcga'\nORDER BY p.cancer_study_identifier"}
+
+◀ result
+{"columns":["cancer_study_identifier","name","sample_count","rna_seq_sample_count","mrna_expression_sample_count"],"rows":[["acc_tcga_pan_can_atlas_2018","Adrenocortical Carcinoma (TCGA, PanCancer Atlas)",92,78,78],["blca_tcga_pan_can_atlas_2018","Bladder Urothelial Carcinoma (TCGA, PanCancer Atlas)",411,407,407],["brca_tcga_pan_can_atlas_2018","Breast Invasive Carcinoma (TCGA, PanCancer Atlas)",1084,1082,1082],["cesc_tcga_pan_can_atlas_2018","Cervical Squamous Cell Carcinoma (TCGA, PanCancer Atlas)",297,294,294],["chol_tcga_pan_can_atlas_2018","Cholangiocarcinoma (TCGA, PanCancer Atlas)",36,36,36],["coadread_tcga_pan_can_atlas_2018","Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)",594,592,592],["dlbc_tcga_pan_can_atlas_2018","Diffuse Large B-Cell Lymphoma (TCGA, PanCancer Atlas)",48,48,48],["esca_tcga_pan_can_atlas_2018","Esophageal Adenocarcinoma (TCGA, PanCancer Atlas)",182,181,181],["gbm_tcga_pan_can_atlas_2018","Glioblastoma Multiforme (TCGA, PanCancer Atlas)",592,160,160],["hnsc_tcga_pan_can_atlas_2018","Head and Neck Squamous Cell Carcinoma (TCGA, PanCancer Atlas)",523,515,515],["kich_tcga_pan_can_atlas_2018","Kidney Chromophobe (TCGA, PanCancer Atlas)",65,65,65],["kirc_tcga_pan_can_atlas_2018","Kidney Renal Clear Cell Carcinoma (TCGA, PanCancer Atlas)",512,510,510],["kirp_tcga_pan_can_atlas_2018","Kidney Renal Papillary Cell Carcinoma (TCGA, PanCancer Atlas)",283,283,283],["laml_tcga_pan_can_atlas_2018","Acute Myeloid Leukemia (TCGA, PanCancer Atlas)",200,173,173],["lgg_tcga_pan_can_atlas_2018","Brain Lower Grade Glioma (TCGA, PanCancer Atlas)",514,514,514],["lihc_tcga_pan_can_atlas_2018","Liver Hepatocellular Carcinoma (TCGA, PanCancer Atlas)",372,366,366],["luad_tcga_pan_can_atlas_2018","Lung Adenocarcinoma (TCGA, PanCancer Atlas)",566,510,510],["lusc_tcga_pan_can_atlas_2018","Lung Squamous Cell Carcinoma (TCGA, PanCancer Atlas)",487,484,484],["meso_tcga_pan_can_atlas_2018","Mesothelioma (TCGA, PanCancer Atlas)",87,87,87],["ov_tcga_pan_can_atlas_2018","Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)",585,300,300],["paad_tcga_pan_can_atlas_2018","Pancreatic Adenocarcinoma (TCGA, PanCancer Atlas)",184,177,177],["pcpg_tcga_pan_can_atlas_2018","Pheochromocytoma and Paraganglioma (TCGA, PanCancer Atlas)",178,178,178],["prad_tcga_pan_can_atlas_2018","Prostate Adenocarcinoma (TCGA, PanCancer Atlas)",494,493,493],["sarc_tcga_pan_can_atlas_2018","Sarcoma (TCGA, PanCancer Atlas)",255,253,253],["skcm_tcga_pan_can_atlas_2018","Skin Cutaneous Melanoma (TCGA, PanCancer Atlas)",448,443,443],["stad_tcga_pan_can_atlas_2018","Stomach Adenocarcinoma (TCGA, PanCancer Atlas)",440,412,412],["tgct_tcga_pan_can_atlas_2018","Testicular Germ Cell Tumors (TCGA, PanCancer Atlas)",149,149,149],["thca_tcga_pan_can_atlas_2018","Thyroid Carcinoma (TCGA, PanCancer Atlas)",500,498,498],["thym_tcga_pan_can_atlas_2018","Thymoma (TCGA, PanCancer Atlas)",123,119,119],["ucec_tcga_pan_can_atlas_2018","Uterine Corpus Endometrial Carcinoma (TCGA, PanCancer Atlas)", … (201 more chars)
+
+▶ clickhouse_run_select_query
+{"query": "WITH cohort AS (\n    SELECT p.cancer_study_identifier, cs.name\n    FROM cancer_study_query_preferences p\n    JOIN cancer_study cs ON p.cancer_study_identifier = cs.cancer_study_identifier\n    WHERE p.preference_name = 'pan_cancer_tcga'\n)\nSELECT\n    g.cancer_study_identifier,\n    c.name AS study_name,\n    countDistinct(g.sample_unique_id) AS profiled_samples,\n    round(medianIf(toFloat64OrNull(g.alteration_value), g.hugo_gene_symbol = 'CD3E'), 2) AS cd3e_median_rsem,\n    round(medianIf(log2(toFloat64OrNull(g…"}
+
+◀ result
+{"columns":["cancer_study_identifier","study_name","profiled_samples","cd3e_median_rsem","cd3e_median_log2","cd3e_p90_log2","cd3d_median_log2","cd3g_median_log2"],"rows":[["thym_tcga_pan_can_atlas_2018","Thymoma (TCGA, PanCancer Atlas)",119,8500.2,13.05,14.59,12.74,9.4],["dlbc_tcga_pan_can_atlas_2018","Diffuse Large B-Cell Lymphoma (TCGA, PanCancer Atlas)",48,1734.14,10.76,12.22,10.07,6.7],["tgct_tcga_pan_can_atlas_2018","Testicular Germ Cell Tumors (TCGA, PanCancer Atlas)",149,480.99,8.91,10.86,7.73,5.47],["kirc_tcga_pan_can_atlas_2018","Kidney Renal Clear Cell Carcinoma (TCGA, PanCancer Atlas)",510,419.11,8.71,10.49,7.14,5.83],["luad_tcga_pan_can_atlas_2018","Lung Adenocarcinoma (TCGA, PanCancer Atlas)",510,382.38,8.58,10.09,7.28,5.5],["stad_tcga_pan_can_atlas_2018","Stomach Adenocarcinoma (TCGA, PanCancer Atlas)",412,316.98,8.31,10.06,7.17,5.79],["cesc_tcga_pan_can_atlas_2018","Cervical Squamous Cell Carcinoma (TCGA, PanCancer Atlas)",294,271.18,8.09,9.89,6.95,4.38],["laml_tcga_pan_can_atlas_2018","Acute Myeloid Leukemia (TCGA, PanCancer Atlas)",173,263.64,8.05,9.95,6.6,5.54],["lusc_tcga_pan_can_atlas_2018","Lung Squamous Cell Carcinoma (TCGA, PanCancer Atlas)",484,259.0,8.02,9.83,6.64,4.96],["paad_tcga_pan_can_atlas_2018","Pancreatic Adenocarcinoma (TCGA, PanCancer Atlas)",177,258.9,8.02,9.79,6.65,4.53],["skcm_tcga_pan_can_atlas_2018","Skin Cutaneous Melanoma (TCGA, PanCancer Atlas)",443,256.82,8.01,11.02,6.44,4.39],["meso_tcga_pan_can_atlas_2018","Mesothelioma (TCGA, PanCancer Atlas)",87,254.92,8.0,9.45,6.47,3.79],["hnsc_tcga_pan_can_atlas_2018","Head and Neck Squamous Cell Carcinoma (TCGA, PanCancer Atlas)",515,250.1,7.97,10.0,6.73,4.79],["brca_tcga_pan_can_atlas_2018","Breast Invasive Carcinoma (TCGA, PanCancer Atlas)",1082,192.82,7.6,9.71,6.11,4.56],["chol_tcga_pan_can_atlas_2018","Cholangiocarcinoma (TCGA, PanCancer Atlas)",36,150.97,7.25,9.71,5.92,3.4],["esca_tcga_pan_can_atlas_2018","Esophageal Adenocarcinoma (TCGA, PanCancer Atlas)",181,147.46,7.21,8.97,5.97,4.45],["ucec_tcga_pan_can_atlas_2018","Uterine Corpus Endometrial Carcinoma (TCGA, PanCancer Atlas)",527,146.93,7.21,9.24,5.7,3.42],["kirp_tcga_pan_can_atlas_2018","Kidney Renal Papillary Cell Carcinoma (TCGA, PanCancer Atlas)",283,135.96,7.1,9.06,5.44,3.17],["prad_tcga_pan_can_atlas_2018","Prostate Adenocarcinoma (TCGA, PanCancer Atlas)",493,134.52,7.08,8.55,5.45,3.5],["lihc_tcga_pan_can_atlas_2018","Liver Hepatocellular Carcinoma (TCGA, PanCancer Atlas)",366,134.23,7.08,9.27,6.0,2.85],["coadread_tcga_pan_can_atlas_2018","Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)",592,131.59,7.05,8.54,5.94,4.19],["blca_tcga_pan_can_atlas_2018","Bladder Urothelial Carcinoma (TCGA, PanCancer Atlas)",407,125.35,6.98,9.53,5.88,3.2],["thca_tcga_pan_can_atlas_2018","Thyroid Carcinoma (TCGA, PanCancer Atlas)",498,114.12,6.85,9.37,5.21,3.28],["sarc_tcga_pan_can_atlas_2018","Sarcoma (TCGA, PanCancer Atlas)",253,105.0,6.73,9.93,5.19,2.99],["ov_tcga_pan_can_atlas_2018","Ovarian Serous Cystadenocarci … (856 more chars)
+
+▶ resolve_and_route
+{"studyIds": ["acc_tcga_pan_can_atlas_2018", "blca_tcga_pan_can_atlas_2018", "brca_tcga_pan_can_atlas_2018", "cesc_tcga_pan_can_atlas_2018", "chol_tcga_pan_can_atlas_2018", "coadread_tcga_pan_can_atlas_2018", "dlbc_tcga_pan_can_atlas_2018", "esca_tcga_pan_can_atlas_2018", "gbm_tcga_pan_can_atlas_2018", "hnsc_tcga_pan_can_atlas_2018", "kich_tcga_pan_can_atlas_2018", "kirc_tcga_pan_can_atlas_2018", "kirp_tcga_pan_can_atlas_2018", "laml_tcga_pan_can_atlas_2018", "lgg_tcga_pan_can_atlas_2018", "lihc_tcga_pan_can_atlas_2018", "luad_tcga_pan_can_atlas_2018", "lusc_tcga_pan_can_atlas_2018", "meso_tcga_pan_can_atlas_2018", "ov_tcga_pan_can_atlas_2018", "paad_tcga_pan_can_atlas_2018", "pcpg_tcga_pan_can_atlas_2018", "prad_tcga_pan_can_atlas_2018", "sarc_tcga_pan_can_atlas_2018", "skcm_tcga_pan_can_atlas_2018", "stad_tcga_pan_can_atlas_2018", "tgct_tcga_pan_can_atlas_2018", "thca_tcga_pan_can_atlas_2018", "thym_tcga_pan_can_atlas_2018", "ucec_tcga_pan_can_atlas_2018", "ucs_tcga_pan_can_atlas_2018", "uvm_tcga_pan_can_atlas_2018"]}
+
+◀ result
+null
+
+▶ navigate_to_results_view
+{"genes": ["CD3E", "CD3D", "CD3G"], "plotsHorzSelection": {"dataType": "clinical_attribute", "selectedDataSourceOption": "CANCER_TYPE_ACRONYM"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "logScale": "true", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "CD3E"}, "studyIds": ["acc_tcga_pan_can_atlas_2018", "blca_tcga_pan_can_atlas_2018", "brca_tcga_pan_can_atlas_2018", "cesc_tcga_pan_can_atlas_2018", "chol_tcga_pan_can_atlas_2018", "coadread_tcga_pan_can_atlas_2018", "dlbc_tcga_pan_can_atlas_2018", "esca_tcga_pan_can_atlas_2018", "gbm_tcga_pan_can_atlas_2018", "hnsc_tcga_pan_can_atlas_2018", "kich_tcga_pan_can_atlas_2018", "kirc_tcga_pan_can_atlas_2018", "kirp_tcga_pan_can_atlas_2018", "laml_tcga_pan_can_atlas_2018", "lgg_tcga_pan_can_atlas_2018", "lihc_tcga_pan_can_atlas_2018", "luad_tcga_pan_can_atlas_2018", "lusc_tcga_pan_can_atlas_2018", "meso_tcga_pan_can_atlas_2018", "ov_tcga_pan_can_atlas_2018", "paad_tcga_pan_can_atlas_2018", "pcpg_tcga_pan_can_atlas_2018", "prad_tcga_pan_can_atlas_2018", "sarc_tcga_pan_can_atlas_2018", "skcm_tcga_pan_can_atlas_2018", "stad_tcga_pan_can_atlas_2018", "tgct_tcga_pan_can_atlas_2018", "thca_tcga_pan_can_atlas_2018", "thym_tcga_pan_can_atlas_2018", "ucec_tcga_pan_can_atlas_2018", "ucs_tcga_pan_can_atlas_2018", "uvm_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=CD3E%0ACD3D%0ACD3G&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE_ACRONYM%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%22916%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","url":"https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=CD3E%0ACD3D%0ACD3G&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE_ACRONYM%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%22916%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","data":{"studyIds":["acc_tcga_pan_can_atlas_2018","blca_tcga_pan_can_atlas_2018","brca_tcga_pan_can_atlas_2018","cesc_tcga_p … (4860 more chars)
+
+═ answer (success)
+### Gene Symbol Clarification
+**`CD3`** is not a single HUGO gene symbol in cBioPortal — the CD3 complex subunits available are **`CD3D`**, **`CD3E`**, and **`CD3G`**. Rather than averaging them into a combined score, the ranking below uses **`CD3E`** (the standard single-gene T-cell marker) and reports **`CD3D`** and **`CD3G`** medians separately alongside it.
+
+### Ranking of TCGA PanCancer Atlas Studies by Median `CD3E` Expression
+- **Cohort:** All **32 TCGA PanCancer Atlas** studies (sample-level RNA-Seq mRNA expression, batch-normalized RSEM; non-Z-score values are used because Z-scores are centered within each study and erase cross-study differences).
+- **Note:** Sample counts are per-study RNA-Seq–profiled samples (multi-study totals reflect study-level sample identifiers and are not guaranteed unique biological samples across overlapping cohorts).
+
+| Rank | TCGA PanCancer Atlas Study | Profiled Samples (n) | `CD3E` Median (RSEM) | `CD3E` Median log2(RSEM+1) | `CD3E` p90 log2(RSEM+1) | `CD3D` Median log2(RSEM+1) | `CD3G` Median log2(RSEM+1) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | [Thymoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=thym_tcga_pan_can_atlas_2018) | 119 | 8,500.20 | 13.05 | 14.59 | 12.74 | 9.40 |
+| 2 | [Diffuse Large B-Cell Lymphoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=dlbc_tcga_pan_can_atlas_2018) | 48 | 1,734.14 | 10.76 | 12.22 | 10.07 | 6.70 |
+| 3 | [Testicular Germ Cell Tumors (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=tgct_tcga_pan_can_atlas_2018) | 149 | 480.99 | 8.91 | 10.86 | 7.73 | 5.47 |
+| 4 | [Kidney Renal Clear Cell Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=kirc_tcga_pan_can_atlas_2018) | 510 | 419.11 | 8.71 | 10.49 | 7.14 | 5.83 |
+| 5 | [Lung Adenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=luad_tcga_pan_can_atlas_2018) | 510 | 382.38 | 8.58 | 10.09 | 7.28 | 5.50 |
+| 6 | [Stomach Adenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=stad_tcga_pan_can_atlas_2018) | 412 | 316.98 | 8.31 | 10.06 | 7.17 | 5.79 |
+| 7 | [Cervical Squamous Cell Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=cesc_tcga_pan_can_atlas_2018) | 294 | 271.18 | 8.09 | 9.89 | 6.95 | 4.38 |
+| 8 | [Acute Myeloid Leukemia (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=laml_tcga_pan_can_atlas_2018) | 173 | 263.64 | 8.05 | 9.95 | 6.60 | 5.54 |
+| 9 | [Lung Squamous Cell Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=lusc_tcga_pan_can_atlas_2018) | 484 | 259.00 | 8.02 | 9.83 | 6.64 | 4.96 |
+| 10 | [Pancreatic Adenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=paad_tcga_pan_can_atlas_2018) | 177 | 258.90 | 8.02 | 9.79 | 6.65 | 4.53 |
+| 11 | [Skin Cutaneous Melanoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=skcm_tcga_pan_can_atlas_2018) | 443 | 256.82 | 8.01 | 11.02 | 6.44 | 4.39 |
+| 12 | [Mesothelioma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=meso_tcga_pan_can_atlas_2018) | 87 | 254.92 | 8.00 | 9.45 | 6.47 | 3.79 |
+| 13 | [Head and Neck Squamous Cell Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=hnsc_tcga_pan_can_atlas_2018) | 515 | 250.10 | 7.97 | 10.00 | 6.73 | 4.79 |
+| 14 | [Breast Invasive Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=brca_tcga_pan_can_atlas_2018) | 1,082 | 192.82 | 7.60 | 9.71 | 6.11 | 4.56 |
+| 15 | [Cholangiocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=chol_tcga_pan_can_atlas_2018) | 36 | 150.97 | 7.25 | 9.71 | 5.92 | 3.40 |
+| 16 | [Esophageal Adenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=esca_tcga_pan_can_atlas_2018) | 181 | 147.46 | 7.21 | 8.97 | 5.97 | 4.45 |
+| 17 | [Uterine Corpus Endometrial Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=ucec_tcga_pan_can_atlas_2018) | 527 | 146.93 | 7.21 | 9.24 | 5.70 | 3.42 |
+| 18 | [Kidney Renal Papillary Cell Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=kirp_tcga_pan_can_atlas_2018) | 283 | 135.96 | 7.10 | 9.06 | 5.44 | 3.17 |
+| 19 | [Prostate Adenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=prad_tcga_pan_can_atlas_2018) | 493 | 134.52 | 7.08 | 8.55 | 5.45 | 3.50 |
+| 20 | [Liver Hepatocellular Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=lihc_tcga_pan_can_atlas_2018) | 366 | 134.23 | 7.08 | 9.27 | 6.00 | 2.85 |
+| 21 | [Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=coadread_tcga_pan_can_atlas_2018) | 592 | 131.59 | 7.05 | 8.54 | 5.94 | 4.19 |
+| 22 | [Bladder Urothelial Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=blca_tcga_pan_can_atlas_2018) | 407 | 125.35 | 6.98 | 9.53 | 5.88 | 3.20 |
+| 23 | [Thyroid Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=thca_tcga_pan_can_atlas_2018) | 498 | 114.12 | 6.85 | 9.37 | 5.21 | 3.28 |
+| 24 | [Sarcoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=sarc_tcga_pan_can_atlas_2018) | 253 | 105.00 | 6.73 | 9.93 | 5.19 | 2.99 |
+| 25 | [Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=ov_tcga_pan_can_atlas_2018) | 300 | 99.78 | 6.65 | 8.64 | 4.97 | 3.87 |
+| 26 | [Kidney Chromophobe (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=kich_tcga_pan_can_atlas_2018) | 65 | 41.72 | 5.42 | 6.99 | 3.35 | 1.57 |
+| 27 | [Uterine Carcinosarcoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=ucs_tcga_pan_can_atlas_2018) | 57 | 40.14 | 5.36 | 7.86 | 3.79 | 1.59 |
+| 28 | [Pheochromocytoma and Paraganglioma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=pcpg_tcga_pan_can_atlas_2018) | 178 | 33.87 | 5.12 | 6.94 | 3.71 | 1.61 |
+| 29 | [Glioblastoma Multiforme (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=gbm_tcga_pan_can_atlas_2018) | 160 | 32.52 | 5.07 | 6.81 | 3.86 | 1.73 |
+| 30 | [Uveal Melanoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=uvm_tcga_pan_can_atlas_2018) | 80 | 25.45 | 4.72 | 8.66 | 2.61 | 0.94 |
+| 31 | [Adrenocortical Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=acc_tcga_pan_can_atlas_2018) | 78 | 14.91 | 3.99 | 7.75 | 2.04 | 0.66 |
+| 32 | [Brain Lower Grade Glioma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=lgg_tcga_pan_can_atlas_2018) | 514 | 6.91 | 2.98 | 5.77 | 1.22 | 0.65 |
+
+*Note on upper tails:* Several cohorts rank higher at the 90th percentile (`p90`) than by median alone — for example, Skin Cutaneous Melanoma ranks 11th by median `CD3E` (8.01) but 3rd by `p90` (11.02).
+
+### Explore in cBioPortal
+- [CD3E, CD3D, and CD3G mRNA Expression Across TCGA PanCancer Atlas Studies (Plots Tab)](https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=CD3E%0ACD3D%0ACD3G&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE_ACRONYM%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%22916%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D)
+  - Scatter/box plots: CD3E mRNA expression (y-axis) by cancer type acronym (x-axis). `CD3D` and `CD3G` are also loaded in the gene selector so you can switch the y-axis gene directly.
+
+### Next Steps
+Let me know if you would like to:
+1. Re-rank specifically by **`CD3D`** or **`CD3G`**, or compute an explicit combined signature (e.g., mean of `log2(RSEM + 1)` across `CD3D`, `CD3E`, and `CD3G`).
+2. Compare clinical or genomic features between high vs. low `CD3E` expression groups within a specific TCGA study.

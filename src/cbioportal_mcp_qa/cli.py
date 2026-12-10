@@ -17,6 +17,8 @@ from .agent_prompt import (
     fetch_model_specs,
     prompt_fingerprint,
 )
+from .agy_cli import DEFAULT_EFFORT as AGY_DEFAULT_EFFORT
+from .agy_cli import AgyClient
 from .anthropic_api import (
     DEFAULT_AGENT_MODEL,
     DEFAULT_JUDGE_MODEL,
@@ -94,6 +96,12 @@ def _models(value: str | None, target: str, runner: str = "agents-api") -> list[
         if unknown := [m for m in models if m not in offered]:
             raise click.BadParameter(f"the openai runner has no model(s) {unknown}; choose from {offered}")
         return models
+    if runner == "agy":
+        offered = [k for k, m in MODELS.items() if m.agy_id]
+        models = [m.strip() for m in value.split(",") if m.strip()] if value else offered[:1]
+        if unknown := [m for m in models if m not in offered]:
+            raise click.BadParameter(f"the agy runner has no model(s) {unknown}; choose from {offered}")
+        return models
     offered = list(TARGETS[target].specs)
     if runner == "claude-code":
         offered += [k for k, m in MODELS.items() if m.claude_code_id and k not in offered]
@@ -113,7 +121,7 @@ def _langfuse(settings) -> Langfuse:
     return langfuse
 
 
-RUNNERS = ["agents-api", "claude-code", "openai", "api"]
+RUNNERS = ["agents-api", "claude-code", "openai", "api", "agy"]
 runner_option = click.option(
     "--runner",
     type=click.Choice(RUNNERS),
@@ -137,7 +145,7 @@ provider_option = click.option(
 )
 
 # Runners that answer with the agent's prompt and the MCP servers themselves (not the deployed agent).
-LOCAL_RUNNERS = {"claude-code", "openai", "api"}
+LOCAL_RUNNERS = {"claude-code", "openai", "api", "agy"}
 
 
 def openai_options(f):
@@ -413,6 +421,10 @@ def _check_claude_code_effort(runner: str, models: list[str], effort: str | None
     lowers one a model lacks, silently)."""
     if runner == "api" and effort:
         raise click.UsageError("--reasoning-effort isn't supported by the api runner (it runs thinking off)")
+    if runner == "agy":
+        if effort and (unsupported := [m for m in models if effort not in MODELS[m].effort_levels]):
+            raise click.UsageError(f"--reasoning-effort {effort!r} isn't a level of {', '.join(unsupported)}")
+        return
     if runner != "claude-code" or not effort:
         return
     if effort not in EFFORT_LEVELS:
@@ -434,6 +446,8 @@ def _session_efforts(runner: str, reasoning_effort: str | None, models: list[str
     deployed agent's own."""
     if runner == "openai":
         return {m: reasoning_effort or "default" for m in models}
+    if runner == "agy":
+        return {m: reasoning_effort or AGY_DEFAULT_EFFORT for m in models}
     if runner == "api":
         return {m: "default" for m in models}
     if runner == "claude-code":
@@ -569,6 +583,19 @@ def _client(
             resolved,
             aws_region=settings.aws_region,
             max_tool_rounds=max_tool_rounds,
+            transcript_dir=transcript_dir,
+        )
+    if runner == "agy":
+        try:
+            token = None if settings.database_mcp_url else OAuthTokens(settings.database_connector_url)
+        except RuntimeError as exc:
+            raise click.ClickException(str(exc)) from exc
+        return AgyClient(
+            prompt or _agent_prompt(settings, target)["instructions"],
+            settings.database_mcp_url or settings.database_connector_url,
+            settings.navigator_mcp_url,
+            database_token=token,
+            reasoning_effort=reasoning_effort,
             transcript_dir=transcript_dir,
         )
     if runner == "openai":
@@ -760,7 +787,7 @@ def mcp_login(url: str | None) -> None:
     "--model",
     type=click.Choice(
         MODEL_CHOICES
-        + [k for k, m in MODELS.items() if k not in MODEL_CHOICES and (m.openai_id or m.claude_code_id)]
+        + [k for k, m in MODELS.items() if k not in MODEL_CHOICES and (m.openai_id or m.claude_code_id or m.agy_id)]
     ),
     default=None,
     help="Default: the target's first.",
@@ -809,7 +836,7 @@ def ask(
             provider=provider,
         )
         try:
-            if runner in ("openai", "api"):
+            if runner in ("openai", "api", "agy"):
                 await client.start()
             return await client.ask(question, model)
         finally:
@@ -1065,6 +1092,8 @@ def run(
         # The reasoning effort answers are asked with, for the report and for --resume to keep.
         if runner == "openai":
             extra["reasoning_effort"] = reasoning_effort or "default"
+        elif runner == "agy":
+            extra["reasoning_efforts"] = _session_efforts(runner, reasoning_effort, models)
         elif runner == "api":
             extra["reasoning_efforts"] = _session_efforts(runner, reasoning_effort, models)
         elif runner == "claude-code":
@@ -1076,7 +1105,7 @@ def run(
             extra["reasoning_efforts"], extra["model_specs"] = _deployed_efforts(
                 settings, target, models, extra["agents"]
             )
-        if runner in ("openai", "api"):
+        if runner in ("openai", "api", "agy"):
             extra["database_mcp"] = settings.database_mcp_url or settings.database_connector_url
             extra["database_mcp_env"] = mcp_env
             extra["navigator_mcp"] = settings.navigator_mcp_url
@@ -1122,6 +1151,12 @@ def run(
             elif runner == "api":
                 await client.start()
                 bench.data.setdefault("api", client.describe())
+                bench.save()
+            elif runner == "agy":
+                await client.start()
+                bench.data.setdefault("agy", client.describe())
+                if db_info := client.server_info.get("cbioportal-database"):
+                    bench.data.setdefault("versions", {}).setdefault("cbioportal_mcp", db_info)
                 bench.save()
             while True:
                 await collect_answers(bench, questions, client, concurrency)
