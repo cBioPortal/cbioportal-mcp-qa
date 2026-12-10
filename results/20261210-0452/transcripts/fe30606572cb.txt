@@ -1,0 +1,229 @@
+Q (gemini-4-neon): In TCGA PanCancer Atlas colorectal cancer, compare copy number vs mRNA vs protein for MYC, ERBB2 and CCND1.
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ search_oncotree
+{"search_term": "colorectal cancer"}
+
+◀ result
+[{"code":"CAIS","name":"Colon Adenocarcinoma In Situ","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > COADREAD > CAIS"},{"code":"CMC","name":"Medullary Carcinoma of the Colon","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > CMC"},{"code":"COAD","name":"Colon Adenocarcinoma","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > COADREAD > COAD"},{"code":"COADREAD","name":"Colorectal Adenocarcinoma","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > COADREAD"},{"code":"MACR","name":"Mucinous Adenocarcinoma of the Colon and Rectum","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > COADREAD > MACR"},{"code":"READ","name":"Rectal Adenocarcinoma","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > COADREAD > READ"},{"code":"SRCCR","name":"Signet Ring Cell Adenocarcinoma of the Colon and Rectum","score":65,"mainType":"Colorectal Cancer","tissue":"Bowel","hierarchy":"BOWEL > COADREAD > SRCCR"}]
+
+▶ list_studies
+{"search": "TCGA PanCancer colorectal"}
+
+◀ result
+[{"cancer_study_identifier":"coadread_tcga_pan_can_atlas_2018","name":"Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)","type_of_cancer_id":"coadread","sample_count":594,"has_guide":true,"url":"https://www.cbioportal.org/study/summary?id=coadread_tcga_pan_can_atlas_2018"}]
+
+▶ read_guide
+{"uri": "cbioportal://study-guide/coadread_tcga_pan_can_atlas_2018"}
+
+◀ result
+# Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)
+
+**Study ID:** `coadread_tcga_pan_can_atlas_2018`
+
+See `_tcga_pancan_template.md` for common TCGA clinical attributes.
+
+## Study-Specific Attributes
+
+### Microsatellite Instability (MSI)
+There is no `MSI_STATUS` attribute. Three attributes carry MSI (594 patients, one sample each):
+
+| Attribute | Definition | MSI-high count |
+|-----------|------------|----------------|
+| `SUBTYPE` | TCGA molecular classification: `COAD_MSI` 60 + `READ_MSI` 3 | **63** |
+| `MSI_SENSOR_SCORE` | MSIsensor score ≥10 (indeterminate 4–10: 10 more) | 78 of 584 scored |
+| `MSI_SCORE_MANTIS` | MANTIS score >0.4 (>0.6 = MSI: 67; 0.4–0.6 indeterminate) | 89 of 557 scored |
+
+**For "MSI-high" questions, use `SUBTYPE` IN (`COAD_MSI`, `READ_MSI`)** (the TCGA molecular classification) and state which definition you used; mention the score-based alternatives if the counts matter. Do not switch to `coadread_tcga_pub` to find MSI; this study has it.
+```sql
+SELECT count(DISTINCT patient_unique_id) AS msi_patients   -- 63
+FROM clinical_data_derived
+WHERE cancer_study_identifier = 'coadread_tcga_pan_can_atlas_2018'
+  AND attribute_name = 'SUBTYPE' AND attribute_value IN ('COAD_MSI', 'READ_MSI');
+```
+
+### Molecular Classification (`SUBTYPE`, patients)
+`COAD_CIN` 226, `READ_CIN` 102, `COAD_MSI` 60, `COAD_GS` 49, `READ_GS` 9, `COAD_POLE` 6, `READ_POLE` 4, `READ_MSI` 3, blank 135.
+- **Hypermutated**: no `HYPERMUTATED` attribute. Use `SUBTYPE` MSI + POLE (73 patients), or `TMB_NONSYNONYMOUS` ≥10 (83 samples; all MSI and POLE tumors exceed it).
+- **CMS (consensus molecular subtypes)** are not available in this study.
+
+### Anatomic Location
+There is no `TUMOR_LOCATION` attribute.
+- Colon vs rectum: `TUMOR_TISSUE_SITE` — Colon 436, Rectum 152, blank 6.
+- Subsite (for left vs right): `ICD_O_3_SITE` — right: C18.0 cecum 81, C18.2 ascending 100, C18.3 hepatic flexure 10; transverse C18.4 20; left: C18.5 splenic flexure 5, C18.6 descending 16, C18.7 sigmoid 106, C19.9 rectosigmoid 72, C20.9 rectum 81; C18.9 colon NOS 97 (side unknown).
+
+## Key Genes
+| Gene | Frequency | Clinical Relevance |
+|------|-----------|-------------------|
+| APC | ~80% | Initiating event in most CRC |
+| TP53 | ~55% | Progression marker |
+| KRAS | ~40% | Predicts anti-EGFR resistance |
+| PIK3CA | ~15% | May predict aspirin benefit |
+| BRAF | ~10% | V600E poor prognosis (MSS context) |
+| SMAD4 | ~10% | TGF-β pathway |
+
+## Notes
+- MSI-H tumors respond well to immunotherapy
+- KRAS/NRAS mutations contraindicate anti-EGFR therapy
+- BRAF V600E has different prognosis in MSI-H vs MSS context
+- Left vs right-sided tumors have different biology and outcomes
+
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ resolve_and_route
+{"studyIds": ["coadread_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"coadread_tcga_pan_can_atlas_2018","name":"Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":594,"studyViewUrl":"https://www.cbioportal.org/study?id=coadread_tcga_pan_can_atlas_2018","metadata":{"clinicalAttributeIds":["AGE","AJCC_PATHOLOGIC_TUMOR_STAGE","AJCC_STAGING_EDITION","ANEUPLOIDY_SCORE","BUFFA_HYPOXIA_SCORE","CANCER_TYPE","CANCER_TYPE_ACRONYM","CANCER_TYPE_DETAILED","DAYS_LAST_FOLLOWUP","DAYS_TO_BIRTH","DAYS_TO_INITIAL_PATHOLOGIC_DIAGNOSIS","DFS_MONTHS","DFS_STATUS","DSS_MONTHS","DSS_STATUS","ETHNICITY","FORM_COMPLETION_DATE","FRACTION_GENOME_ALTERED","GENETIC_ANCESTRY_LABEL","GRADE","HISTORY_NEOADJUVANT_TRTYN","ICD_10","ICD_O_3_HISTOLOGY","ICD_O_3_SITE","INFORMED_CONSENT_VERIFIED","IN_PANCANPATHWAYS_FREEZE","MSI_SCORE_MANTIS","MSI_SENSOR_SCORE","MUTATION_COUNT","NEW_TUMOR_EVENT_AFTER_INITIAL_TREATMENT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","OTHER_PATIENT_ID","PATH_M_STAGE","PATH_N_STAGE","PATH_T_STAGE","PERSON_NEOPLASM_CANCER_STATUS","PFS_MONTHS","PFS_STATUS","PRIMARY_LYMPH_NODE_PRESENTATION_ASSESSMENT","PRIOR_DX","RACE","RADIATION_THERAPY","RAGNUM_HYPOXIA_SCORE","SAMPLE_COUNT","SAMPLE_TYPE","SEX","SOMATIC_STATUS","SUBTYPE","TBL_SCORE","TISSUE_PROSPECTIVE_COLLECTION_INDICATOR","TISSUE_RETROSPECTIVE_COLLECTION_INDICATOR","TISSUE_SOURCE_SITE","TISSUE_SOURCE_SITE_CODE","TMB_NONSYNONYMOUS","TUMOR_TISSUE_SITE","TUMOR_TYPE","WEIGHT","WINTER_HYPOXIA_SCORE"],"molecularProfileIds":["coadread_tcga_pan_can_atlas_2018_gistic","coadread_tcga_pan_can_atlas_2018_log2CNA","coadread_tcga_pan_can_atlas_2018_mutations","coadread_tcga_pan_can_atlas_2018_protein_quantification","coadread_tcga_pan_can_atlas_2018_protein_quantification_zscores","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","coadread_tcga_pan_can_atlas_2018_rppa","coadread_tcga_pan_can_atlas_2018_rppa_Zscores","coadread_tcga_pan_can_atlas_2018_structural_variants"],"genericAssayProfiles":["coadread_tcga_pan_can_atlas_2018_armlevel_cna","coadread_tcga_pan_can_atlas_2018_genetic_ancestry","coadread_tcga_pan_can_atlas_2018_methylation_hm27_hm450_merge","coadread_tcga_pan_can_atlas_2018_methylation_hm450"],"heatmapProfileIds":["coadread_tcga_pan_can_atlas_2018_protein_quantification_zscores","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","coadread_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","coadread_tcga_pan_can_atlas_2018_rppa_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","protein","generic_assay_armlevel_c … (70 more chars)
+
+▶ clickhouse_run_select_query
+{"query": "SELECT hugo_gene_symbol,\n       profile_type,\n       count() AS n_valid_samples\nFROM genetic_alteration_derived\nWHERE cancer_study_identifier = 'coadread_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol IN ('MYC', 'ERBB2', 'CCND1')\n  AND alteration_value NOT IN ('', 'NA')\n  AND toFloat64OrNull(alteration_value) IS NOT NULL\nGROUP BY hugo_gene_symbol, profile_type\nORDER BY hugo_gene_symbol, profile_type"}
+
+◀ result
+{"columns":["hugo_gene_symbol","profile_type","n_valid_samples"],"rows":[["CCND1","gistic",592],["CCND1","log2CNA",592],["CCND1","rna_seq_v2_mrna",592],["CCND1","rna_seq_v2_mrna_median_Zscores",592],["CCND1","rna_seq_v2_mrna_median_all_sample_Zscores",592],["CCND1","rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores",592],["CCND1","rppa",464],["CCND1","rppa_Zscores",464],["ERBB2","gistic",592],["ERBB2","log2CNA",592],["ERBB2","protein_quantification",84],["ERBB2","protein_quantification_zscores",84],["ERBB2","rna_seq_v2_mrna",592],["ERBB2","rna_seq_v2_mrna_median_Zscores",592],["ERBB2","rna_seq_v2_mrna_median_all_sample_Zscores",592],["ERBB2","rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores",592],["ERBB2","rppa",464],["ERBB2","rppa_Zscores",464],["MYC","gistic",592],["MYC","log2CNA",592],["MYC","rna_seq_v2_mrna",592],["MYC","rna_seq_v2_mrna_median_Zscores",592],["MYC","rna_seq_v2_mrna_median_all_sample_Zscores",592],["MYC","rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores",592],["MYC","rppa",464],["MYC","rppa_Zscores",464]],"row_count":26}
+
+▶ clickhouse_run_select_query
+{"query": "WITH vals AS (\n    SELECT hugo_gene_symbol,\n           sample_unique_id,\n           profile_type,\n           toFloat64OrNull(alteration_value) AS v\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'coadread_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol IN ('MYC', 'ERBB2', 'CCND1')\n      AND profile_type IN ('log2CNA', 'rna_seq_v2_mrna', 'rppa', 'protein_quantification')\n      AND alteration_value NOT IN ('', 'NA')\n      AND toFloat64OrNull(alteration_value) IS NOT NULL\n),\npivote…"}
+
+◀ result
+{"columns":["hugo_gene_symbol","n_cna_mrna","rho_cna_mrna","n_cna_rppa","rho_cna_rppa","n_mrna_rppa","rho_mrna_rppa","n_cna_ms","rho_cna_ms","n_mrna_ms","rho_mrna_ms","n_rppa_ms","rho_rppa_ms"],"rows":[["CCND1",590,0.21,463,-0.023,462,0.277,0,null,0,null,0,null],["ERBB2",590,0.403,463,0.092,462,0.124,83,0.319,83,0.445,74,0.309],["MYC",590,0.381,463,0.094,462,0.045,0,null,0,null,0,null]],"row_count":3}
+
+▶ clickhouse_run_select_query
+{"query": "WITH vals AS (\n    SELECT hugo_gene_symbol,\n           sample_unique_id,\n           profile_type,\n           toFloat64OrNull(alteration_value) AS v\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'coadread_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol IN ('MYC', 'ERBB2', 'CCND1')\n      AND profile_type IN ('gistic', 'rna_seq_v2_mrna', 'rna_seq_v2_mrna_median_all_sample_Zscores', 'rppa', 'rppa_Zscores')\n      AND alteration_value NOT IN ('', 'NA')\n      AND toFloat64OrNull(alter…"}
+
+◀ result
+{"columns":["hugo_gene_symbol","gistic_call","n_gistic","n_mrna","med_log2_rsem","med_mrna_z","n_rppa","med_rppa","med_rppa_z"],"rows":[["CCND1",-2,1,1,10.53,-2.75,1,-0.32,-1.48],["CCND1",-1,91,91,11.98,-0.42,70,-0.08,-0.06],["CCND1",0,429,427,12.28,0.06,345,-0.08,-0.02],["CCND1",1,70,70,12.31,0.11,46,-0.1,-0.16],["CCND1",2,1,1,14.34,3.37,1,0.29,2.14],["ERBB2",-1,67,67,11.82,-0.49,48,0.9,-0.14],["ERBB2",0,375,373,12.16,-0.12,304,0.89,-0.16],["ERBB2",1,130,130,12.47,0.23,96,0.98,-0.03],["ERBB2",2,20,20,16.22,4.42,15,2.11,1.59],["MYC",-1,9,9,11.95,-0.64,7,1.18,0.18],["MYC",0,230,230,12.25,-0.28,188,0.99,-0.17],["MYC",1,323,321,12.75,0.32,245,1.07,-0.01],["MYC",2,30,30,12.86,0.46,23,1.1,0.04]],"row_count":13}
+
+▶ navigate_to_results_view
+{"genes": ["MYC", "ERBB2", "CCND1"], "plotsHorzSelection": {"dataType": "COPY_NUMBER_ALTERATION", "selectedDataSourceOption": "gistic", "selectedGeneOption": "ERBB2"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "logScale": "true", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "ERBB2"}, "studyIds": ["coadread_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/plots?cancer_study_list=coadread_tcga_pan_can_atlas_2018&gene_list=MYC%0AERBB2%0ACCND1&case_set_id=coadread_tcga_pan_can_atlas_2018_all&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22COPY_NUMBER_ALTERATION%22%2C%22selectedDataSourceOption%22%3A%22gistic%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","url":"https://www.cbioportal.org/results/plots?cancer_study_list=coadread_tcga_pan_can_atlas_2018&gene_list=MYC%0AERBB2%0ACCND1&case_set_id=coadread_tcga_pan_can_atlas_2018_all&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22COPY_NUMBER_ALTERATION%22%2C%22selectedDataSourceOption%22%3A%22gistic%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","data":{"studyIds":["coadread_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"coadread_tcga_pan_can_atlas_2018","name":"Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":594}],"genes":["MYC","ERBB2","CCND1"],"caseSetId":"coadread_tcga_pan_can_atlas_2018_all","pageDescription":"Scatter/box plots: ERBB2 mRNA expression (y-axis) by ERBB2 CNA (x-axis)."}}
+
+▶ navigate_to_study_view
+{"plotsHorzSelection": {"dataType": "MRNA_EXPRESSION", "logScale": "true", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "ERBB2"}, "plotsVertSelection": {"dataType": "PROTEIN_LEVEL", "selectedDataSourceOption": "rppa", "selectedGeneOption": "ERBB2"}, "studyIds": ["coadread_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/study/plots?id=coadread_tcga_pan_can_atlas_2018&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22PROTEIN_LEVEL%22%2C%22selectedDataSourceOption%22%3A%22rppa%22%7D","url":"https://www.cbioportal.org/study/plots?id=coadread_tcga_pan_can_atlas_2018&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22PROTEIN_LEVEL%22%2C%22selectedDataSourceOption%22%3A%22rppa%22%7D","data":{"studyIds":["coadread_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"coadread_tcga_pan_can_atlas_2018","name":"Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":594}],"tab":"plots","hasFilters":false,"hasPlotsConfig":true,"pageDescription":"Scatter/box plots: ERBB2 protein expression (y-axis) by ERBB2 mRNA expression (x-axis)."}}
+
+═ answer (success)
+In **Colorectal Adenocarcinoma (TCGA, PanCancer Atlas)** (`coadread_tcga_pan_can_atlas_2018`; 594 samples, 1 sample per patient; sample-level analysis), all three genes have copy-number (GISTIC discrete and continuous $\log_2$ CNA; $n = 592$ profiled samples), mRNA (RNA-Seq RSEM; $n = 592$), and RPPA protein ($n = 464$) data. **ERBB2** also has mass-spectrometry protein quantification ($n = 84$), which is not available for **MYC** or **CCND1**.
+
+### 1. Pairwise Spearman Correlations ($\rho$)
+
+Computed on non-Z-scored continuous profiles (continuous $\log_2$ CNA, RNA-Seq RSEM, RPPA protein, and mass-spec protein where available):
+
+| Gene | $\log_2$ CNA vs mRNA ($\rho$, $n$) | $\log_2$ CNA vs RPPA ($\rho$, $n$) | mRNA vs RPPA ($\rho$, $n$) | Mass-Spec Protein ($\rho$, $n$) |
+| :--- | :---: | :---: | :---: | :--- |
+| **ERBB2** | **0.403** ($n=590$) | 0.092 ($n=463$) | 0.124 ($n=462$) | vs $\log_2$ CNA: **0.319** ($n=83$); vs mRNA: **0.445** ($n=83$); vs RPPA: **0.309** ($n=74$) |
+| **MYC** | **0.381** ($n=590$) | 0.094 ($n=463$) | 0.045 ($n=462$) | Not profiled |
+| **CCND1** | **0.210** ($n=590$) | -0.023 ($n=463$) | **0.277** ($n=462$) | Not profiled |
+
+### 2. mRNA and RPPA Protein by Discrete Copy-Number (GISTIC) Status
+
+Percentages use the 592 GISTIC-profiled samples as the denominator.
+
+| Gene | GISTIC Status | Samples (% of 592) | Median mRNA $\log_2(\text{RSEM}+1)$ (Z-score; $n$) | Median RPPA (Z-score; $n$) |
+| :--- | :--- | :---: | :---: | :---: |
+| **ERBB2** | Shallow Del (-1) | 67 (11.3%) | 11.82 (-0.49; $n=67$) | 0.90 (-0.14; $n=48$) |
+| | Diploid (0) | 375 (63.3%) | 12.16 (-0.12; $n=373$) | 0.89 (-0.16; $n=304$) |
+| | Gain (+1) | 130 (22.0%) | 12.47 (0.23; $n=130$) | 0.98 (-0.03; $n=96$) |
+| | **Amplification (+2)** | **20 (3.4%)** | **16.22 (4.42; $n=20$)** | **2.11 (1.59; $n=15$)** |
+| **MYC** | Shallow Del (-1) | 9 (1.5%) | 11.95 (-0.64; $n=9$) | 1.18 (0.18; $n=7$) |
+| | Diploid (0) | 230 (38.9%) | 12.25 (-0.28; $n=230$) | 0.99 (-0.17; $n=188$) |
+| | Gain (+1) | 323 (54.6%) | 12.75 (0.32; $n=321$) | 1.07 (-0.01; $n=245$) |
+| | **Amplification (+2)** | **30 (5.1%)** | **12.86 (0.46; $n=30$)** | **1.10 (0.04; $n=23$)** |
+| **CCND1** | Deep Del (-2) | 1 (0.2%) | 10.53 (-2.75; $n=1$) | -0.32 (-1.48; $n=1$) |
+| | Shallow Del (-1) | 91 (15.4%) | 11.98 (-0.42; $n=91$) | -0.08 (-0.06; $n=70$) |
+| | Diploid (0) | 429 (72.5%) | 12.28 (0.06; $n=427$) | -0.08 (-0.02; $n=345$) |
+| | Gain (+1) | 70 (11.8%) | 12.31 (0.11; $n=70$) | -0.10 (-0.16; $n=46$) |
+| | **Amplification (+2)** | **1 (0.2%)** | **14.34 (3.37; $n=1$)** | **0.29 (2.14; $n=1$)** |
+
+**Key patterns:**
+- **ERBB2** shows the clearest copy-number-to-mRNA-to-protein concordance in amplified tumors: the 20/592 (3.4%) amplified cases jump sharply in both mRNA (median Z-score 4.42 vs -0.12 in diploid) and RPPA protein (median Z-score 1.59 vs -0.16 in diploid), and ERBB2 mass-spec protein correlates more strongly with both $\log_2$ CNA ($\rho=0.319$) and mRNA ($\rho=0.445$) than RPPA does across the full cohort.
+- **MYC** is frequently gained (323/592, 54.6%) or amplified (30/592, 5.1%) with a moderate CNA–mRNA correlation ($\rho=0.381$), but RPPA protein levels show little concordance with either copy number ($\rho=0.094$) or mRNA ($\rho=0.045$).
+- **CCND1** is rarely amplified (1/592, 0.2%); gains (70/592, 11.8%) do not elevate median RPPA over diploid (-0.10 vs -0.08), while mRNA and RPPA show a modest positive correlation ($\rho=0.277$).
+
+---
+
+### Explore in cBioPortal
+
+- [ResultsView Plots — ERBB2 CNA vs mRNA (MYC, ERBB2, CCND1 preloaded)](https://www.cbioportal.org/results/plots?cancer_study_list=coadread_tcga_pan_can_atlas_2018&gene_list=MYC%0AERBB2%0ACCND1&case_set_id=coadread_tcga_pan_can_atlas_2018_all&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22COPY_NUMBER_ALTERATION%22%2C%22selectedDataSourceOption%22%3A%22gistic%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D) — Scatter/box plots: ERBB2 mRNA expression (y-axis) by ERBB2 CNA (x-axis). Use the gene and data-type dropdowns to switch between **MYC**, **ERBB2**, and **CCND1** or swap in RPPA / $\log_2$ CNA.
+- [StudyView Plots — ERBB2 mRNA vs RPPA Protein](https://www.cbioportal.org/study/plots?id=coadread_tcga_pan_can_atlas_2018&plots_horz_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%222064%22%2C%22dataType%22%3A%22PROTEIN_LEVEL%22%2C%22selectedDataSourceOption%22%3A%22rppa%22%7D) — Scatter/box plots: ERBB2 protein expression (y-axis) by ERBB2 mRNA expression (x-axis).
+
+**Next steps you might want to explore:**
+1. Break down these CNA–mRNA–protein patterns by TCGA molecular subtype (`CIN` vs `MSI` vs `GS` vs `POLE`) or colon vs rectum site.
+2. Inspect the 20 **ERBB2**-amplified cases for co-occurring mutations (e.g., *KRAS*, *BRAF*, *TP53*) or link an OncoPrint with mRNA and RPPA heatmap tracks for all three genes.

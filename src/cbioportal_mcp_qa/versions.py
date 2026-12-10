@@ -130,6 +130,12 @@ def claude_code() -> str:
     return subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
 
 
+def agy_cli() -> str:
+    return subprocess.run(
+        ["agy", "--version"], capture_output=True, text=True, timeout=30, check=True
+    ).stdout.strip()
+
+
 REPO_DIR = Path(__file__).resolve().parents[2]
 
 
@@ -164,6 +170,8 @@ def collect(settings, runner: str, target: str) -> dict:
         versions["cbioportal_mcp"] = _probe(lambda: mcp_server(settings.database_mcp_url))
     if runner == "claude-code":
         versions["claude_code"] = _probe(claude_code)
+    elif runner == "agy":
+        versions["agy"] = _probe(agy_cli)
     elif runner in ("openai", "api"):
         pass  # the endpoint and MCP servers are recorded by the runner (run.json `openai`)
     else:

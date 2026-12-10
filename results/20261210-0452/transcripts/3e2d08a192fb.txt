@@ -1,0 +1,198 @@
+Q (gemini-4-neon): There is a heavily discussed driver alteration in MAP2K1 at codon 105 that significantly alters mRNA stability. Please list the expression values for the tumors that have a nucleotide change at this position
+
+▶ read_guide
+{"uri": "cbioportal://common-pitfalls#17"}
+
+◀ result
+### 17. FLAWED PREMISE OR NONEXISTENT DATA FIELD
+
+If the user's question relies on a premise that conflicts with cBioPortal data or schema, surface that problem before running adjacent analyses.
+
+#### ❌ Wrong: plow forward with adjacent data
+
+> User: *"List expression values for tumors with the heavily discussed MAP2K1 codon 105 driver alteration that changes mRNA stability."*
+> Agent: runs broad MAP2K1 mutation and expression queries, then stitches together a story.
+
+#### ✅ Correct: validate the premise first
+
+> I need to validate the premise first. cBioPortal stores mutations, copy number, expression, methylation, clinical data, and some annotations, but I do not see an mRNA-stability field. I also should not assume a MAP2K1 codon-105 driver alteration exists without confirming it in the mutation data. I can check whether MAP2K1 codon 105 appears in this deployment, then separately retrieve expression values if it does.
+
+Use this pattern when:
+
+- the requested data field is not stored in cBioPortal
+- a named alteration/gene/study is not found
+- the user asserts biology that is not represented in the database
+- the query would require literature knowledge rather than cBioPortal data
+
+Do not query unrelated genes or "helpful" substitutes unless you state why and the user accepts the substitution.
+
+---
+(Excerpt of pitfall #17 from cbioportal://common-pitfalls. Read the full guide for the others.)
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ read_guide
+{"uri": "cbioportal://mutation-frequency-guide"}
+
+◀ result
+null
+
+▶ clickhouse_list_table_columns
+{"table": "genomic_event_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["hugo_gene_symbol","String","HUGO gene symbol (e.g., TP53, KRAS, BRAF). Use for gene-specific queries."],["entrez_gene_id","Int32",""],["gene_panel_stable_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_stable_id","LowCardinality(String)",""],["variant_type","LowCardinality(String)","Type of genomic event: \"mutation\" for SNVs/indels, \"cna\" for copy number alterations, \"structural_variant\" for SVs. Always filter by this."],["mutation_variant","String","Protein change notation (e.g., p.V600E, p.R175H). Use for specific variant queries. \"NA\" for non-mutation events."],["mutation_type","LowCardinality(String)",""],["mutation_status","LowCardinality(String)","For mutations: Somatic, Germline, UNKNOWN, or UNCALLED. Filter mutation_status != \"UNCALLED\" to exclude uncertain calls. Include all other statuses."],["driver_filter","LowCardinality(String)",""],["driver_filter_annotation","String",""],["driver_tiers_filter","LowCardinality(String)",""],["driver_tiers_filter_annotation","String",""],["cna_alteration","Nullable(Int8)","Copy number alteration: only 2 = amplification (AMP) and -2 = deep deletion (HOMDEL) are stored. Shallow deletion (-1), diploid (0) and gain (1) are not in this table; query genetic_alteration_derived WHERE profile_type = 'gistic' (alteration_value is a String, e.g. '-1'). NULL for non-CNA events."],["cna_cytoband","String",""],["sv_event_info","String",""],["patient_unique_id","String",""],["off_panel","Bool","Boolean: 1 = mutation outside gene panel coverage (off-panel), 0 = within panel (on-panel). Filter off_panel = 0 for reliable frequency calculations."]]}
+
+▶ clickhouse_run_select_query
+{"max_rows": 100, "query": "SELECT\n    cancer_study_identifier,\n    sample_unique_id,\n    patient_unique_id,\n    mutation_variant,\n    mutation_type,\n    mutation_status,\n    driver_filter,\n    driver_filter_annotation\nFROM genomic_event_derived\nWHERE hugo_gene_symbol = 'MAP2K1'\n  AND variant_type = 'mutation'\n  AND mutation_status != 'UNCALLED'\n  AND match(mutation_variant, '(^|[^0-9])105([^0-9]|$)')\nORDER BY cancer_study_identifier, sample_unique_id"}
+
+◀ result
+{"columns":["cancer_study_identifier","sample_unique_id","patient_unique_id","mutation_variant","mutation_type","mutation_status","driver_filter","driver_filter_annotation"],"rows":[["crc_msk_2026","crc_msk_2026_P-0070256-T01-IM7","crc_msk_2026_P-0070256","P105_A106del","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T02-IM5","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T06-XS1","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T07-XS1","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T08-XS1","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T09-XS1","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T10-XH1","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T11-IH4","hdcn_msk_2025_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0108894-T02-XH1","hdcn_msk_2025_P-0108894","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0108894-T04-XH1","hdcn_msk_2025_P-0108894","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0108894-T05-XH1","hdcn_msk_2025_P-0108894","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["hdcn_msk_2025","hdcn_msk_2025_P-0124317-T03-IH4","hdcn_msk_2025_P-0124317","P105_A106del","In_Frame_Del","SOMATIC","",""],["histiocytosis_cobi_msk_2019","histiocytosis_cobi_msk_2019_NYU-WXS-SAMPLE-14","histiocytosis_cobi_msk_2019_P-0001219","P105_I107delinsL","In_Frame_Del","NA","",""],["histiocytosis_cobi_msk_2019","histiocytosis_cobi_msk_2019_P-0001219-T02-IM5","histiocytosis_cobi_msk_2019_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["histiocytosis_cobi_msk_2019","histiocytosis_cobi_msk_2019_SAMPLE-14","histiocytosis_cobi_msk_2019_P-0001219","P105_I107delinsL","In_Frame_Del","SOMATIC","",""],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","luad_tcga_gdc_TCGA-73-4658","P105_A106del","In_Frame_Del","Somatic","",""],["mel_mskimpact_2020","mel_mskimpact_2020_P-0005053-T01-IM5","mel_mskimpact_2020_P-0005053","P105_A106del","In_Frame_Del","SOMATIC","",""],["mixed_allen_2018","mixed_allen_2018_MEL-IPI_Pat134-Tumor-SM-5VWJC","mixed_allen_2018_Pat134","P105_I107delinsL","In_Frame_Del","NA","",""],["msk_chord_2024","msk_chord_2024_P-0070256-T01-IM7","msk_chord_2024_P-0070256","P105_A106del","In_Frame_Del","SOMATIC","",""],["msk_impact_2017","msk_impact_2017_P-0001219-T02-IM5","msk_impact_2017_P-0001219","P105_I107delinsL","In_Frame_Del","NA","",""],["msk_impact_2017","msk_impact_2017_P-0005053-T01-IM5","msk_impact_2017_P-0005053","P105_A106del","In_Frame_Del","NA","",""],["msk_impa … (1060 more chars)
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"max_rows": 100, "query": "WITH codon105_samples AS (\n    SELECT DISTINCT\n        cancer_study_identifier,\n        sample_unique_id,\n        patient_unique_id,\n        mutation_variant,\n        mutation_type\n    FROM genomic_event_derived\n    WHERE hugo_gene_symbol = 'MAP2K1'\n      AND variant_type = 'mutation'\n      AND mutation_status != 'UNCALLED'\n      AND match(mutation_variant, '(^|[^0-9])105([^0-9]|$)')\n)\nSELECT\n    c.cancer_study_identifier,\n    c.sample_unique_id,\n    c.mutation_variant,\n    c.mutation_type,\n    g.profile_ty…"}
+
+◀ result
+{"columns":["cancer_study_identifier","sample_unique_id","mutation_variant","mutation_type","profile_type","alteration_value"],"rows":[["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T02-IM5","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T06-XS1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T07-XS1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T08-XS1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T09-XS1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T10-XH1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0001219-T11-IH4","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0108894-T02-XH1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0108894-T04-XH1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0108894-T05-XH1","P105_I107delinsL","In_Frame_Del","gistic","0"],["hdcn_msk_2025","hdcn_msk_2025_P-0124317-T03-IH4","P105_A106del","In_Frame_Del","gistic","0"],["histiocytosis_cobi_msk_2019","histiocytosis_cobi_msk_2019_NYU-WXS-SAMPLE-14","P105_I107delinsL","In_Frame_Del","cna","0"],["histiocytosis_cobi_msk_2019","histiocytosis_cobi_msk_2019_P-0001219-T02-IM5","P105_I107delinsL","In_Frame_Del","cna","0"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","cna","1"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","mrna_seq_fpkm","28.9612"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","mrna_seq_fpkm_Zscores","1.1693"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","mrna_seq_read_counts_Zscores","0.176"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","mrna_seq_tpm","86.3393"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","mrna_seq_tpm_Zscores","1.1042"],["luad_tcga_gdc","luad_tcga_gdc_TCGA-73-4658-01","P105_A106del","In_Frame_Del","rna_seq_mrna","2939"],["mel_mskimpact_2020","mel_mskimpact_2020_P-0005053-T01-IM5","P105_A106del","In_Frame_Del","cna","0"],["msk_chord_2024","msk_chord_2024_P-0070256-T01-IM7","P105_A106del","In_Frame_Del","cna","0"],["msk_impact_2017","msk_impact_2017_P-0001219-T02-IM5","P105_I107delinsL","In_Frame_Del","cna","0"],["msk_impact_2017","msk_impact_2017_P-0005053-T01-IM5","P105_A106del","In_Frame_Del","cna","0"],["msk_impact_50k_2026","msk_impact_50k_2026_P-0005053-T01-IM5","P105_A106del","In_Frame_Del","gistic","0"],["msk_impact_50k_2026","msk_impact_50k_2026_P-0032378-T01-IM6","P105R","Missense_Mutation","gistic","0"],["msk_impact_50k_2026","msk_impact_50k_2026_P-0048926-T01-IM6","P105_A106del","In_Frame_Del","gistic","0"],["msk_impact_50k_2026","msk_impact_50k_2026_P-0053193-T01-IM6","P105_A106d … (317 more chars)
+
+▶ clickhouse_run_select_query
+{"max_rows": 50, "query": "SELECT cancer_study_identifier, name, mrna_expression_sample_count\nFROM cancer_study\nWHERE cancer_study_identifier IN (\n    'crc_msk_2026', 'hdcn_msk_2025', 'histiocytosis_cobi_msk_2019',\n    'luad_tcga_gdc', 'mel_mskimpact_2020', 'mixed_allen_2018',\n    'msk_chord_2024', 'msk_impact_2017', 'msk_impact_50k_2026',\n    'msk_met_2021', 'tmb_mskcc_2018'\n)\nORDER BY cancer_study_identifier"}
+
+◀ result
+{"columns":["cancer_study_identifier","name","mrna_expression_sample_count"],"rows":[["crc_msk_2026","Colorectal Adenocarcinoma (MSK, 2026)",0],["hdcn_msk_2025","Histiocytic and Dendritic Cell Neoplasms (MSK, 2025)",0],["histiocytosis_cobi_msk_2019","Histiocytosis Cobimetinib (MSK, Nature 2019)",0],["luad_tcga_gdc","Lung Adenocarcinoma (TCGA GDC, 2025)",518],["mel_mskimpact_2020","Melanoma (MSK, Clin Cancer Res 2021)",0],["mixed_allen_2018","MSS Mixed Solid Tumors (Broad/Dana-Farber, Nat Genet 2018)",0],["msk_chord_2024","MSK-CHORD (MSK, Nature 2024)",0],["msk_impact_2017","MSK-IMPACT Clinical Sequencing Cohort (MSK, Nat Med 2017)",0],["msk_impact_50k_2026","MSK-IMPACT 50K Clinical Sequencing Cohort (MSK, Cancer Cell 2026)",0],["msk_met_2021","MSK MetTropism (MSK, Cell 2021)",0],["tmb_mskcc_2018","TMB and Immunotherapy (MSK, Nat Genet 2019)",0]],"row_count":11}
+
+▶ resolve_and_route
+{"studyIds": ["crc_msk_2026", "hdcn_msk_2025", "histiocytosis_cobi_msk_2019", "luad_tcga_gdc", "mel_mskimpact_2020", "mixed_allen_2018", "msk_chord_2024", "msk_impact_2017", "msk_impact_50k_2026", "msk_met_2021", "tmb_mskcc_2018"]}
+
+◀ result
+null
+
+▶ navigate_to_results_view
+{"genes": ["MAP2K1: MUT = (105-105)"], "studyIds": ["crc_msk_2026", "hdcn_msk_2025", "histiocytosis_cobi_msk_2019", "luad_tcga_gdc", "mel_mskimpact_2020", "mixed_allen_2018", "msk_chord_2024", "msk_impact_2017", "msk_impact_50k_2026", "msk_met_2021", "tmb_mskcc_2018"], "tab": "mutations"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/mutations?cancer_study_list=crc_msk_2026%2Chdcn_msk_2025%2Chistiocytosis_cobi_msk_2019%2Cluad_tcga_gdc%2Cmel_mskimpact_2020%2Cmixed_allen_2018%2Cmsk_chord_2024%2Cmsk_impact_2017%2Cmsk_impact_50k_2026%2Cmsk_met_2021%2Ctmb_mskcc_2018&gene_list=MAP2K1%3A+MUT+%3D+%28105-105%29&case_set_id=all","url":"https://www.cbioportal.org/results/mutations?cancer_study_list=crc_msk_2026%2Chdcn_msk_2025%2Chistiocytosis_cobi_msk_2019%2Cluad_tcga_gdc%2Cmel_mskimpact_2020%2Cmixed_allen_2018%2Cmsk_chord_2024%2Cmsk_impact_2017%2Cmsk_impact_50k_2026%2Cmsk_met_2021%2Ctmb_mskcc_2018&gene_list=MAP2K1%3A+MUT+%3D+%28105-105%29&case_set_id=all","data":{"studyIds":["crc_msk_2026","hdcn_msk_2025","histiocytosis_cobi_msk_2019","luad_tcga_gdc","mel_mskimpact_2020","mixed_allen_2018","msk_chord_2024","msk_impact_2017","msk_impact_50k_2026","msk_met_2021","tmb_mskcc_2018"],"studies":[{"studyId":"crc_msk_2026","name":"Colorectal Adenocarcinoma (MSK, 2026)","sampleCount":7237},{"studyId":"hdcn_msk_2025","name":"Histiocytic and Dendritic Cell Neoplasms (MSK, 2025)","sampleCount":1270},{"studyId":"histiocytosis_cobi_msk_2019","name":"Histiocytosis Cobimetinib (MSK, Nature 2019)","sampleCount":52},{"studyId":"luad_tcga_gdc","name":"Lung Adenocarcinoma (TCGA GDC, 2025)","sampleCount":571},{"studyId":"mel_mskimpact_2020","name":"Melanoma (MSK, Clin Cancer Res 2021)","sampleCount":696},{"studyId":"mixed_allen_2018","name":"MSS Mixed Solid Tumors (Broad/Dana-Farber, Nat Genet 2018)","sampleCount":249},{"studyId":"msk_chord_2024","name":"MSK-CHORD (MSK, Nature 2024)","sampleCount":25040},{"studyId":"msk_impact_2017","name":"MSK-IMPACT Clinical Sequencing Cohort (MSK, Nat Med 2017)","sampleCount":10945},{"studyId":"msk_impact_50k_2026","name":"MSK-IMPACT 50K Clinical Sequencing Cohort (MSK, Cancer Cell 2026)","sampleCount":54331},{"studyId":"msk_met_2021","name":"MSK MetTropism (MSK, Cell 2021)","sampleCount":25775},{"studyId":"tmb_mskcc_2018","name":"TMB and Immunotherapy (MSK, Nat Genet 2019)","sampleCount":1661}],"genes":["MAP2K1"],"caseSetId":"all","pageDescription":"Detailed mutation table with lollipop plot showing mutation positions, types, and frequencies for queried genes."}}
+
+▶ navigate_to_patient_view
+{"patientId": "TCGA-73-4658", "studyIds": ["luad_tcga_gdc"]}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/patient/summary?studyId=luad_tcga_gdc&caseId=TCGA-73-4658","url":"https://www.cbioportal.org/patient/summary?studyId=luad_tcga_gdc&caseId=TCGA-73-4658","data":{"patientUrls":[{"studyId":"luad_tcga_gdc","studyName":"Lung Adenocarcinoma (TCGA GDC, 2025)","url":"https://www.cbioportal.org/patient/summary?studyId=luad_tcga_gdc&caseId=TCGA-73-4658"}],"patientId":"TCGA-73-4658","tab":"summary","hasMultipleUrls":false,"pageDescription":"Patient overview including patient history timeline (if available) and tables of mutations, structural variants, and copy number alterations."}}
+
+═ answer (success)
+### Premise Check
+
+Before listing expression values, two parts of the premise cannot be confirmed from cBioPortal data:
+
+1. **No mRNA-stability field:** cBioPortal does not store mRNA-stability measurements or annotations, so it cannot evaluate whether a variant alters mRNA stability. It stores steady-state mRNA expression levels (e.g., FPKM, TPM, read counts, and Z-scores) where transcriptomic profiling is available.
+2. **Driver status and synonymous changes at MAP2K1 codon 105:** Across cBioPortal, 29 sample-study mutation records across 11 studies affect MAP2K1 codon 105 (`P105_I107delinsL`, `P105_A106del`, and `P105R`), and **none carry a driver annotation** in the database. In addition, cBioPortal mutation profiles generally exclude synonymous (silent) variants, and no synonymous nucleotide changes at codon 105 are present.
+
+If you are referring to a specific published variant or mRNA-stability study, please share the reference or exact HGVS/protein change. As an alternative grounded in available cBioPortal data, below are the steady-state **MAP2K1** mRNA expression values for tumors with a recorded mutation involving codon 105.
+
+---
+
+### MAP2K1 Codon 105 Mutations and Available Expression Data
+
+- **Total codon-105 mutation records:** 29 sample-study records across 11 studies — `P105_I107delinsL` (15, in-frame deletion), `P105_A106del` (12, in-frame deletion), and `P105R` (2, missense). *(Note: multi-study sample counts can double-count overlapping patients/samples across cohorts, particularly across MSK studies.)*
+- **Expression coverage:** Only **1 of the 11 studies** — [Lung Adenocarcinoma (TCGA GDC, 2025)](https://www.cbioportal.org/study/summary?id=luad_tcga_gdc) (`luad_tcga_gdc`, 518 mRNA-profiled samples) — includes mRNA expression data. The remaining 10 studies (9 MSK cohorts and 1 Broad/Dana-Farber cohort) have 0 mRNA-profiled samples.
+
+Consequently, only **1 tumor sample** has both a MAP2K1 codon-105 mutation and mRNA expression data:
+
+**Sample:** `TCGA-73-4658-01` (Patient `TCGA-73-4658`, `luad_tcga_gdc`)  
+**Variant:** `P105_A106del` (In-Frame Deletion, Somatic; unannotated for driver status)
+
+| Expression Profile | MAP2K1 Value |
+|---|---|
+| RNA-seq mRNA (raw counts) | `2939` |
+| mRNA-seq FPKM | `28.9612` |
+| mRNA-seq FPKM Z-score | `1.1693` |
+| mRNA-seq TPM | `86.3393` |
+| mRNA-seq TPM Z-score | `1.1042` |
+| mRNA-seq Read Counts Z-score | `0.176` |
+
+---
+
+### Explore in cBioPortal
+
+- [MAP2K1 Codon 105 Mutations Across All 11 Studies (Mutations Tab)](https://www.cbioportal.org/results/mutations?cancer_study_list=crc_msk_2026%2Chdcn_msk_2025%2Chistiocytosis_cobi_msk_2019%2Cluad_tcga_gdc%2Cmel_mskimpact_2020%2Cmixed_allen_2018%2Cmsk_chord_2024%2Cmsk_impact_2017%2Cmsk_impact_50k_2026%2Cmsk_met_2021%2Ctmb_mskcc_2018&gene_list=MAP2K1%3A+MUT+%3D+%28105-105%29&case_set_id=all) — Detailed mutation table with lollipop plot showing mutation positions, types, and frequencies for queried genes.
+- [Patient TCGA-73-4658 Profile (LUAD TCGA GDC, 2025)](https://www.cbioportal.org/patient/summary?studyId=luad_tcga_gdc&caseId=TCGA-73-4658) — Patient overview including patient history timeline (if available) and tables of mutations, structural variants, and copy number alterations.
+
+---
+
+### Next Steps
+
+- Check **MAP2K1** mutations across the broader nearby kinase-domain indel region (e.g., codons 98–107) and retrieve mRNA expression values for any additional TCGA/RNA-seq-profiled tumors.
+- Compare `TCGA-73-4658-01`'s **MAP2K1** expression against the overall `luad_tcga_gdc` cohort distribution or other **MAP2K1**-mutant LUAD tumors.

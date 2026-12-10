@@ -1,0 +1,344 @@
+Q (gemini-4-neon): In TCGA breast cancer (PanCancer Atlas), give me a group comparison of mRNA expression between ATM-mutated and ATM wild-type patients who were treated with tamoxifen.
+
+▶ read_guide
+{"uri": "cbioportal://treatment-guide"}
+
+◀ result
+# Treatment Data Query Guide
+
+## Overview
+
+Treatment data in cBioPortal is stored as **clinical events**, separate from clinical attributes. This allows for timeline-based treatment records with start/stop dates.
+
+## Start Here: Treatment Views
+
+For "most common treatments / agents / regimens in study X", use the parameterized views (documented in `cbioportal://clinical-data-guide`, Study-View Chart Counts):
+
+```sql
+-- Patients per agent (the portal's Treatment chart), with type/subtype arrays
+SELECT * FROM treatment_counts_in_study(study='msk_chord_2024') ORDER BY patients DESC LIMIT 20;
+
+-- Same-day agent combinations (investigational, prior-medication and radiation events excluded)
+SELECT * FROM treatment_regimens_in_study(study='msk_chord_2024') ORDER BY patients DESC LIMIT 20;
+```
+
+Write event queries (below) only for subgroups, timelines or keys the views do not expose.
+
+## Key Tables
+
+| Table | Description |
+|-------|-------------|
+| `treatment_event_agents` | One row per Treatment event that has an AGENT: `cancer_study_identifier`, `patient_unique_id`, `clinical_event_id`, `start_date`, `agent`, `treatment_type`, `treatment_subtype`. Type and subtype come from the same event as the agent (TREATMENT_TYPE / Treatment_TYPE and SUBTYPE / TREATMENT_SUBTYPE keys are already merged). Event type matching is already case-insensitive. |
+| `clinical_event_derived` | All events: `cancer_study_identifier`, `patient_stable_id`, `event_type`, `start_date`, `stop_date` |
+| `clinical_event_data_derived` | Every key/value pair of every event: `cancer_study_identifier`, `patient_unique_id`, `event_type`, `key`, `value`, `start_date`, `stop_date`. It has no event id, so it cannot pair an agent with its subtype; use `treatment_event_agents` for that. |
+
+`start_date` / `stop_date` are days from diagnosis.
+
+## Event Types
+
+Not all studies have all event types. Common ones include:
+
+| Event Type | Description |
+|------------|-------------|
+| `Treatment` / `TREATMENT` | Drug/therapy administration |
+| `SURGERY` | Surgical procedures |
+| `Diagnosis` | Diagnosis events |
+| `LAB_TEST` | Laboratory results |
+| `Sequencing` | Sequencing events |
+| `Sample acquisition` | Sample collection |
+| `PATHOLOGY` / `Pathology` | Pathology reports |
+
+## Basic *** Queries
+
+### List Available Event Types in a Study
+
+```sql
+SELECT event_type, COUNT(*) AS event_count
+FROM clinical_event_derived
+WHERE cancer_study_identifier = 'your_study_id'
+GROUP BY event_type
+ORDER BY event_count DESC;
+```
+
+### List Treatment Data Keys in a Study
+
+```sql
+SELECT key, COUNT(*) AS cnt
+FROM clinical_event_data_derived
+WHERE cancer_study_identifier = 'your_study_id'
+  AND event_type IN ('Treatment', 'TREATMENT')
+GROUP BY key
+ORDER BY cnt DESC;
+```
+
+### Get Most Common Treatment Agents
+
+```sql
+SELECT agent, COUNT(DISTINCT patient_unique_id) AS patient_count
+FROM treatment_event_agents
+WHERE cancer_study_identifier = 'your_study_id'
+GROUP BY agent
+ORDER BY patient_count DESC
+LIMIT 20;
+```
+
+## Advan … (4534 more chars)
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ read_guide
+{"uri": "cbioportal://statistical-tests-guide"}
+
+◀ result
+null
+
+▶ list_studies
+{"search": "breast tcga pan"}
+
+◀ result
+[{"cancer_study_identifier":"brca_tcga_pan_can_atlas_2018","name":"Breast Invasive Carcinoma (TCGA, PanCancer Atlas)","type_of_cancer_id":"brca","sample_count":1084,"has_guide":true,"url":"https://www.cbioportal.org/study/summary?id=brca_tcga_pan_can_atlas_2018"}]
+
+▶ read_guide
+{"uri": "cbioportal://study-guide/brca_tcga_pan_can_atlas_2018"}
+
+◀ result
+# Breast Invasive Carcinoma (TCGA, PanCancer Atlas)
+
+**Study ID:** `brca_tcga_pan_can_atlas_2018`
+
+See `_tcga_pancan_template.md` for common TCGA clinical attributes.
+
+## Study-Specific Attributes
+
+### Molecular Subtypes
+| Attribute | Description | Values (patients) |
+|-----------|-------------|--------|
+| `SUBTYPE` | PAM50 molecular subtype | `BRCA_LumA` 499, `BRCA_LumB` 197, `BRCA_Basal` 171, `BRCA_Her2` 78, `BRCA_Normal` 36, blank 103 |
+
+### Histology
+| Attribute | Description | Values (samples) |
+|-----------|-------------|--------|
+| `CANCER_TYPE_DETAILED` | Histological type | Breast Invasive Ductal Carcinoma 780, Breast Invasive Lobular Carcinoma 201, Breast Invasive Carcinoma (NOS) 77, Breast Invasive Mixed Mucinous Carcinoma 17, Metaplastic Breast Cancer 8, Invasive Breast Carcinoma 1 |
+
+### Not available in this study
+- **ER / PR / HER2 receptor status and triple-negative status**: no clinical attribute; say it is not available here. Do not infer receptor status from `SUBTYPE`: PAM50 is an expression-based classification, not IHC/FISH. If the user accepts an expression-based proxy, `BRCA_Basal` (≈ triple-negative) or `BRCA_Her2` can be offered, labelled as PAM50. ERBB2 amplification is available from CNA data.
+- `GRADE` is blank for all samples.
+
+## Key Genes
+- **TP53**: Most frequently mutated (~30%)
+- **PIK3CA**: Common in ER+ tumors (~35%)
+- **CDH1**: Enriched in lobular carcinoma
+- **GATA3**: Luminal marker
+- **ERBB2**: HER2 amplification target
+
+## Notes
+- Molecular subtypes (PAM50) correlate strongly with clinical behavior
+- Lobular vs ductal distinction has different mutation profiles
+
+
+▶ resolve_and_route
+{"studyIds": ["brca_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"brca_tcga_pan_can_atlas_2018","name":"Breast Invasive Carcinoma (TCGA, PanCancer Atlas)","sampleCount":1084,"studyViewUrl":"https://www.cbioportal.org/study?id=brca_tcga_pan_can_atlas_2018","metadata":{"clinicalAttributeIds":["AGE","AJCC_PATHOLOGIC_TUMOR_STAGE","AJCC_STAGING_EDITION","ANEUPLOIDY_SCORE","BUFFA_HYPOXIA_SCORE","CANCER_TYPE","CANCER_TYPE_ACRONYM","CANCER_TYPE_DETAILED","DAYS_LAST_FOLLOWUP","DAYS_TO_BIRTH","DAYS_TO_INITIAL_PATHOLOGIC_DIAGNOSIS","DFS_MONTHS","DFS_STATUS","DSS_MONTHS","DSS_STATUS","ETHNICITY","FORM_COMPLETION_DATE","FRACTION_GENOME_ALTERED","GENETIC_ANCESTRY_LABEL","GRADE","HISTORY_NEOADJUVANT_TRTYN","ICD_10","ICD_O_3_HISTOLOGY","ICD_O_3_SITE","INFORMED_CONSENT_VERIFIED","IN_PANCANPATHWAYS_FREEZE","MSI_SCORE_MANTIS","MSI_SENSOR_SCORE","MUTATION_COUNT","NEW_TUMOR_EVENT_AFTER_INITIAL_TREATMENT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","OTHER_PATIENT_ID","PATH_M_STAGE","PATH_N_STAGE","PATH_T_STAGE","PERSON_NEOPLASM_CANCER_STATUS","PFS_MONTHS","PFS_STATUS","PRIMARY_LYMPH_NODE_PRESENTATION_ASSESSMENT","PRIOR_DX","RACE","RADIATION_THERAPY","RAGNUM_HYPOXIA_SCORE","SAMPLE_COUNT","SAMPLE_TYPE","SEX","SOMATIC_STATUS","SUBTYPE","TBL_SCORE","TISSUE_PROSPECTIVE_COLLECTION_INDICATOR","TISSUE_RETROSPECTIVE_COLLECTION_INDICATOR","TISSUE_SOURCE_SITE","TISSUE_SOURCE_SITE_CODE","TMB_NONSYNONYMOUS","TUMOR_TISSUE_SITE","TUMOR_TYPE","WEIGHT","WINTER_HYPOXIA_SCORE"],"molecularProfileIds":["brca_tcga_pan_can_atlas_2018_gistic","brca_tcga_pan_can_atlas_2018_log2CNA","brca_tcga_pan_can_atlas_2018_mutations","brca_tcga_pan_can_atlas_2018_protein_quantification","brca_tcga_pan_can_atlas_2018_protein_quantification_zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","brca_tcga_pan_can_atlas_2018_rppa","brca_tcga_pan_can_atlas_2018_rppa_Zscores","brca_tcga_pan_can_atlas_2018_structural_variants"],"genericAssayProfiles":["brca_tcga_pan_can_atlas_2018_armlevel_cna","brca_tcga_pan_can_atlas_2018_genetic_ancestry","brca_tcga_pan_can_atlas_2018_methylation_hm27_hm450_merge","brca_tcga_pan_can_atlas_2018_methylation_hm450","brca_tcga_pan_can_atlas_2018_phosphoprotein_quantification"],"heatmapProfileIds":["brca_tcga_pan_can_atlas_2018_protein_quantification_zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","brca_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_ref_normal_Zscores","brca_tcga_pan_can_atlas_2018_rppa_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","protein","generic_assay_armlevel_cna","generic_assay_genetic_anc … (83 more chars)
+
+▶ get_studyviewfilter_options
+{"includeTreatments": true, "studyId": "brca_tcga_pan_can_atlas_2018"}
+
+◀ result
+{"success":true,"message":"Successfully retrieved StudyView filter options","data":{"studyId":"brca_tcga_pan_can_atlas_2018","treatments":["\"Chemo, NOS\"","\"Hormone, NOS\"","AE37","Anastrazole","Bevacizumab","Capecitabine","Carboplatin","Cisplatin","Clodronic Acid","Cyclophosphamide","Cyclophosphamide + Docetaxel","Cyclophosphamide + Methotrexate + Fluorouracil","Denosumab","Docetaxel","Docetaxel + Carboplatin + Trastuzumab","Doxorubicin","Doxorubicin + Cyclophosphamide","Doxorubicin + Cyclophosphamide + Tamoxifen","Doxorubicin + Cytoxan + Avastin","Epirubicin","Etoposide","Everolimus","Exemestane","Fluorouracil","Fulvestrant","Gemcitabine","Goserelin","Ibandronate","Ifosfamide","Ixabepilone","Lapatinib","Letrozole","Leuprolide","Megestrol Acetate","Metformin","Methotrexate","Mitomycin","Mitoxantrone","Nelipepimut-S","Paclitaxel","Paclitaxel + Doxorubicin + Cyclophosphamide + Trastuzumab","Palonosetron","Pamidronic Acid","Pegfilgrastim","Pemetrexed","Poly E","Prednisone","Radiation 1","Radiation 2","Radiation 3","Radiation 4","Radiation 5","Rituximab","Sodium Mercaptoetansolfonato","Tamoxifen","Tamoxifen + Anastrozole","Tamoxifen + Leuprolide + Goserelin","Tesetaxel","Toremifene","Trabectedin","Trastuzumab","Triptorelin","Vinblastine","Vincristine","Vinorelbine","Zoledronic Acid"]}}
+
+▶ clickhouse_list_table_columns
+{"table": "treatment_event_agents"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["cancer_study_identifier","String",""],["patient_unique_id","String",""],["clinical_event_id","Int64",""],["start_date","Int64",""],["agent","String",""],["treatment_type","String",""],["treatment_subtype","String",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "genomic_event_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["hugo_gene_symbol","String","HUGO gene symbol (e.g., TP53, KRAS, BRAF). Use for gene-specific queries."],["entrez_gene_id","Int32",""],["gene_panel_stable_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_stable_id","LowCardinality(String)",""],["variant_type","LowCardinality(String)","Type of genomic event: \"mutation\" for SNVs/indels, \"cna\" for copy number alterations, \"structural_variant\" for SVs. Always filter by this."],["mutation_variant","String","Protein change notation (e.g., p.V600E, p.R175H). Use for specific variant queries. \"NA\" for non-mutation events."],["mutation_type","LowCardinality(String)",""],["mutation_status","LowCardinality(String)","For mutations: Somatic, Germline, UNKNOWN, or UNCALLED. Filter mutation_status != \"UNCALLED\" to exclude uncertain calls. Include all other statuses."],["driver_filter","LowCardinality(String)",""],["driver_filter_annotation","String",""],["driver_tiers_filter","LowCardinality(String)",""],["driver_tiers_filter_annotation","String",""],["cna_alteration","Nullable(Int8)","Copy number alteration: only 2 = amplification (AMP) and -2 = deep deletion (HOMDEL) are stored. Shallow deletion (-1), diploid (0) and gain (1) are not in this table; query genetic_alteration_derived WHERE profile_type = 'gistic' (alteration_value is a String, e.g. '-1'). NULL for non-CNA events."],["cna_cytoband","String",""],["sv_event_info","String",""],["patient_unique_id","String",""],["off_panel","Bool","Boolean: 1 = mutation outside gene panel coverage (off-panel), 0 = within panel (on-panel). Filter off_panel = 0 for reliable frequency calculations."]]}
+
+▶ clickhouse_list_table_columns
+{"table": "sample"}
+
+◀ result
+{"error_message":"Query execution failed: HTTPDriver for https://dl96orhu96.us-east-1.aws.clickhouse.cloud:8443 received ClickHouse error code 60\n Code: 60. DB::Exception: Table cbioportal_public_librechat_green.sample does not exist. Maybe you meant cgds_public_librechat_20251209.sample?. (UNKNOWN_TABLE) (version 26.6.1.2708 (official build))\n"}
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    agent,\n    COUNT(DISTINCT patient_unique_id) AS patients\nFROM treatment_event_agents\nWHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n  AND lower(agent) LIKE '%tamoxifen%'\nGROUP BY agent\nORDER BY patients DESC"}
+
+◀ result
+{"columns":["agent","patients"],"rows":[["Tamoxifen",240],["Doxorubicin + Cyclophosphamide + Tamoxifen",3],["Tamoxifen + Anastrozole",2],["Tamoxifen + Leuprolide + Goserelin",1]],"row_count":4}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    COUNT(DISTINCT patient_unique_id) AS total_tamoxifen_any,\n    COUNT(DISTINCT CASE WHEN agent = 'Tamoxifen' THEN patient_unique_id END) AS exact_tamoxifen\nFROM treatment_event_agents\nWHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n  AND lower(agent) LIKE '%tamoxifen%'"}
+
+◀ result
+{"columns":["total_tamoxifen_any","exact_tamoxifen"],"rows":[[245,240]],"row_count":1}
+
+▶ read_guide
+{"uri": "cbioportal://sample-filtering-guide"}
+
+◀ result
+null
+
+▶ clickhouse_list_table_columns
+{"table": "clinical_data_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["internal_id","Int32",""],["sample_unique_id","String","Globally unique sample ID: cancer_study_identifier + \"_\" + sample.stable_id. Empty for patient-level attributes. Use this for sample filtering and joins."],["patient_unique_id","String","Globally unique patient ID: cancer_study_identifier + \"_\" + patient.stable_id. Present for both sample and patient-level attributes."],["attribute_name","LowCardinality(String)","Clinical attribute name (e.g., SAMPLE_TYPE, CANCER_TYPE, AGE, OS_MONTHS). Use with attribute_value for filtering. AGE may be floored or capped for de-identification (e.g. all children recorded as 18, or everyone 89+ recorded as 89 or 90): before age statistics check for a pile-up at the min/max, and if present compute age from DAYS_TO_BIRTH (-days / 365.25)."],["attribute_value","String","Value of the clinical attribute (String). For SAMPLE_TYPE: Primary, Metastasis, Local Recurrence, Unknown. Missing values are empty strings, so use toFloat64OrNull(attribute_value) for numeric comparisons — CAST fails on them."],["cancer_study_identifier","LowCardinality(String)",""],["type","LowCardinality(String)","Data level: \"sample\" for sample-level attributes (e.g., SAMPLE_TYPE), \"patient\" for patient-level attributes (e.g., AGE, OS_MONTHS)."]]}
+
+▶ clickhouse_list_tables
+{}
+
+◀ result
+{"tables":["cancer_study","cancer_study_query_preferences","cancer_study_tags","clinical_attribute_counts","clinical_attribute_meta","clinical_data_derived","clinical_event_data_derived","clinical_event_derived","cna_panel_gene_coverage","cna_wes_coverage","co_altered_genes_in_study","gene","gene_alteration_frequency_by_cancer_type","gene_cna_distribution_in_study","gene_mutation_frequency_by_cancer_type","gene_mutation_frequency_in_studies","gene_mutation_frequency_in_study","gene_mutation_variants_in_study","gene_pair_coexpression","gene_panel_to_gene_derived","generic_assay_data_derived","generic_assay_meta_derived","generic_assay_profile_entity_derived","genetic_alteration_derived","genetic_profile","genomic_event_derived","mutation_derived","mutation_panel_gene_coverage","mutation_wes_coverage","resource","resource_definition","sample_derived","sample_list_members","sample_to_gene_panel_derived","sv_panel_gene_coverage","sv_wes_coverage","top_cna_genes_in_study","top_mutated_genes_in_cohort","top_mutated_genes_in_study","top_sv_genes_in_study","treatment_counts_in_study","treatment_event_agents","treatment_regimens_in_study","type_of_cancer"]}
+
+▶ clickhouse_run_select_query
+{"query": "WITH tam_patients AS (\n    SELECT DISTINCT patient_unique_id,\n           max(agent = 'Tamoxifen') AS has_exact_tam\n    FROM treatment_event_agents\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND lower(agent) LIKE '%tamoxifen%'\n    GROUP BY patient_unique_id\n),\ntam_samples AS (\n    SELECT DISTINCT c.patient_unique_id, c.sample_unique_id, t.has_exact_tam\n    FROM clinical_data_derived c\n    INNER JOIN tam_patients t ON c.patient_unique_id = t.patient_unique_id\n    WHERE c.cancer_s…"}
+
+◀ result
+{"columns":["has_exact_tam","variant_type","mutation_status","patients","samples"],"rows":[[1,"cna","NA",6,6],[1,"mutation",".",5,5]],"row_count":2}
+
+▶ clickhouse_list_table_columns
+{"table": "sample_to_gene_panel_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["alteration_type","LowCardinality(String)",""],["gene_panel_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_id","LowCardinality(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"query": "WITH tam_patients AS (\n    SELECT DISTINCT patient_unique_id,\n           max(agent = 'Tamoxifen') AS has_exact_tam\n    FROM treatment_event_agents\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND lower(agent) LIKE '%tamoxifen%'\n    GROUP BY patient_unique_id\n),\ntam_samples AS (\n    SELECT DISTINCT c.patient_unique_id, c.sample_unique_id, t.has_exact_tam\n    FROM clinical_data_derived c\n    INNER JOIN tam_patients t ON c.patient_unique_id = t.patient_unique_id\n    WHERE c.cancer_s…"}
+
+◀ result
+{"columns":["has_exact_tam","patients","samples","mrna_profiled_samples"],"rows":[[1,240,240,239],[0,5,5,5]],"row_count":2}
+
+▶ clickhouse_run_select_query
+{"query": "WITH tam_patients AS (\n    SELECT DISTINCT patient_unique_id\n    FROM treatment_event_agents\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND lower(agent) LIKE '%tamoxifen%'\n)\nSELECT\n    patient_unique_id,\n    sample_unique_id,\n    mutation_type,\n    mutation_variant,\n    mutation_status,\n    driver_filter\nFROM genomic_event_derived\nWHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'ATM'\n  AND variant_type = 'mutation'\n  AND off_panel = 0\n  A…"}
+
+◀ result
+{"columns":["patient_unique_id","sample_unique_id","mutation_type","mutation_variant","mutation_status","driver_filter"],"rows":[["brca_tcga_pan_can_atlas_2018_TCGA-A2-A0T7","brca_tcga_pan_can_atlas_2018_TCGA-A2-A0T7-01","Nonsense_Mutation","R3047*",".",""],["brca_tcga_pan_can_atlas_2018_TCGA-AO-A0JM","brca_tcga_pan_can_atlas_2018_TCGA-AO-A0JM-01","Nonsense_Mutation","R2993*",".",""],["brca_tcga_pan_can_atlas_2018_TCGA-E2-A1IE","brca_tcga_pan_can_atlas_2018_TCGA-E2-A1IE-01","Missense_Mutation","L2780R",".",""],["brca_tcga_pan_can_atlas_2018_TCGA-EW-A2FV","brca_tcga_pan_can_atlas_2018_TCGA-EW-A2FV-01","Frame_Shift_Del","K2303Rfs*7",".",""],["brca_tcga_pan_can_atlas_2018_TCGA-EW-A2FV","brca_tcga_pan_can_atlas_2018_TCGA-EW-A2FV-01","Frame_Shift_Del","F2908Lfs*30",".",""],["brca_tcga_pan_can_atlas_2018_TCGA-EW-A2FV","brca_tcga_pan_can_atlas_2018_TCGA-EW-A2FV-01","Frame_Shift_Del","L210Wfs*20",".",""],["brca_tcga_pan_can_atlas_2018_TCGA-LL-A5YN","brca_tcga_pan_can_atlas_2018_TCGA-LL-A5YN-01","Frame_Shift_Ins","L663Ffs*42",".",""]],"row_count":7}
+
+▶ clickhouse_run_select_query
+{"query": "WITH tam_patients AS (\n    SELECT DISTINCT patient_unique_id\n    FROM treatment_event_agents\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND lower(agent) LIKE '%tamoxifen%'\n),\ntam_samples AS (\n    SELECT DISTINCT c.patient_unique_id, c.sample_unique_id\n    FROM clinical_data_derived c\n    INNER JOIN tam_patients t ON c.patient_unique_id = t.patient_unique_id\n    WHERE c.cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND c.sample_unique_id != ''\n),\nmut_profiled AS…"}
+
+◀ result
+{"columns":["atm_group","mut_profiled_patients","mrna_profiled_samples","mean_log2_rsem","median_log2_rsem","mean_zscore","median_zscore"],"rows":[["ATM_Mutated",5,5,9.41,9.28,-0.48,-0.65],["ATM_Not_Mutated",235,235,9.89,10.02,0.14,0.31]],"row_count":2}
+
+▶ navigate_to_group_comparison
+{"groups": [{"name": "ATM Mutated (Tamoxifen)", "studyViewFilter": {"geneFilters": [{"geneQueries": [[{"hugoGeneSymbol": "ATM"}]], "molecularProfileIds": ["brca_tcga_pan_can_atlas_2018_mutations"]}]}}, {"isUnselected": true, "name": "ATM Wild-Type / Not Mutated (Tamoxifen)"}], "studyIds": ["brca_tcga_pan_can_atlas_2018"], "studyViewFilter": {"genomicProfiles": [["mutations"]], "patientTreatmentFilters": {"filters": [{"filters": [{"treatment": "Tamoxifen"}, {"treatment": "Doxorubicin + Cyclophosphamide + Tamoxifen"}, {"treatment": "Tamoxifen + Anastrozole"}, {"treatment": "Tamoxifen + Leuprolide + Goserelin"}]}]}}, "tab": "mrna"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/comparison/mrna?comparisonId=6b1abc25795bfa2419d933b3","url":"https://www.cbioportal.org/comparison/mrna?comparisonId=6b1abc25795bfa2419d933b3","data":{"description":"Group comparison (2 custom groups)","studies":["brca_tcga_pan_can_atlas_2018"],"totalGroups":2,"groups":[{"name":"ATM Mutated (Tamoxifen)","sampleCount":5},{"name":"ATM Wild-Type / Not Mutated (Tamoxifen)","sampleCount":235}],"studyViewUrl":"https://www.cbioportal.org/study?id=brca_tcga_pan_can_atlas_2018#filterJson=%7B%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%5D%2C%22patientTreatmentFilters%22%3A%7B%22filters%22%3A%5B%7B%22filters%22%3A%5B%7B%22treatment%22%3A%22Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Doxorubicin%20%2B%20Cyclophosphamide%20%2B%20Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Anastrozole%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Leuprolide%20%2B%20Goserelin%22%7D%5D%7D%5D%7D%7D","groupUrls":[{"groupName":"ATM Mutated (Tamoxifen)","url":"https://www.cbioportal.org/study?id=brca_tcga_pan_can_atlas_2018#filterJson=%7B%22studyIds%22%3A%5B%22brca_tcga_pan_can_atlas_2018%22%5D%2C%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%5D%2C%22patientTreatmentFilters%22%3A%7B%22filters%22%3A%5B%7B%22filters%22%3A%5B%7B%22treatment%22%3A%22Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Doxorubicin%20%2B%20Cyclophosphamide%20%2B%20Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Anastrozole%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Leuprolide%20%2B%20Goserelin%22%7D%5D%7D%5D%7D%2C%22geneFilters%22%3A%5B%7B%22geneQueries%22%3A%5B%5B%7B%22hugoGeneSymbol%22%3A%22ATM%22%7D%5D%5D%2C%22molecularProfileIds%22%3A%5B%22brca_tcga_pan_can_atlas_2018_mutations%22%5D%7D%5D%7D"}],"pageDescription":"mRNA expression for all genes compared across ATM Mutated (Tamoxifen) (5) vs ATM Wild-Type / Not Mutated (Tamoxifen) (235)."}}
+
+▶ clickhouse_run_select_query
+{"query": "WITH tam_patients AS (\n    SELECT DISTINCT patient_unique_id\n    FROM treatment_event_agents\n    WHERE cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND lower(agent) LIKE '%tamoxifen%'\n),\ntam_samples AS (\n    SELECT DISTINCT c.patient_unique_id, c.sample_unique_id\n    FROM clinical_data_derived c\n    INNER JOIN tam_patients t ON c.patient_unique_id = t.patient_unique_id\n    WHERE c.cancer_study_identifier = 'brca_tcga_pan_can_atlas_2018'\n      AND c.sample_unique_id != ''\n),\nmut_profiled AS…"}
+
+◀ result
+{"columns":["atm_group","mrna_and_mut_profiled_samples","mean_log2_rsem","median_log2_rsem","mean_zscore","median_zscore"],"rows":[["ATM_Mutated",5,9.41,9.28,-0.48,-0.65],["ATM_Not_Mutated",234,9.89,10.02,0.14,0.31]],"row_count":2}
+
+═ answer (success)
+### Cohort & Group Summary
+
+**Study:** [Breast Invasive Carcinoma (TCGA, PanCancer Atlas)](https://www.cbioportal.org/study/summary?id=brca_tcga_pan_can_atlas_2018) (`brca_tcga_pan_can_atlas_2018`, 1,084 samples; 1 sample per patient in the tamoxifen-treated subset).
+
+- **Tamoxifen-treated patients:** **245 patients** received a tamoxifen-containing regimen (`Tamoxifen`: 240; `Doxorubicin + Cyclophosphamide + Tamoxifen`: 3; `Tamoxifen + Anastrozole`: 2; `Tamoxifen + Leuprolide + Goserelin`: 1; one patient appears in more than one regimen entry). Because unrecorded treatment cannot be distinguished from no treatment, raw counts are reported rather than a study-wide percentage.
+- **Mutation-profiled tamoxifen cohort:** **240 / 245** patients are profiled for mutations (excluding 5 unprofiled patients):
+  - **ATM Mutated (Tamoxifen):** **5 / 240** profiled patients (**2.08%**); all 5 have mRNA expression data (`n = 5`). Across these 5 patients there are 7 `ATM` mutations: 2 nonsense (`R3047*`, `R2993*`), 4 frameshift (`K2303Rfs*7`, `F2908Lfs*30`, `L210Wfs*20` in one sample, and `L663Ffs*42`), and 1 missense (`L2780R`).
+  - **ATM Not Mutated (Tamoxifen):** **235 / 240** profiled patients (**97.92%**); **234** have mRNA expression data (`n = 234`). *(Note: this group reflects absence of `ATM` mutations only; copy-number alterations are not excluded — 6 tamoxifen-treated patients have `ATM` amplifications or deep deletions.)*
+
+### `ATM` mRNA Expression Summary (Descriptive)
+
+| Group | Mutation-Profiled Patients | mRNA-Profiled Samples | Mean `log2(RSEM + 1)` | Median `log2(RSEM + 1)` | Mean Z-Score (All Samples) | Median Z-Score (All Samples) |
+|---|---:|---:|---:|---:|---:|---:|
+| **ATM Mutated (Tamoxifen)** | 5 | 5 | 9.41 | 9.28 | −0.48 | −0.65 |
+| **ATM Not Mutated (Tamoxifen)** | 235 | 234 | 9.89 | 10.02 | 0.14 | 0.31 |
+
+For a 2-group comparison of continuous mRNA expression, the appropriate test is **Student's t-test** on `log2(RSEM + 1)` values with **Benjamini-Hochberg FDR (q-value)** correction across all genes (computed directly in the Group Comparison link below, or in R via `t.test(...)` / Python via `scipy.stats.ttest_ind(...)`). Interpret differential expression results cautiously given the small `ATM`-mutated sample size (`n = 5`).
+
+---
+
+### cBioPortal Links
+
+- **[Group Comparison — mRNA Expression Tab](https://www.cbioportal.org/comparison/mrna?comparisonId=6b1abc25795bfa2419d933b3)**  
+  mRNA expression for all genes compared across ATM Mutated (Tamoxifen) (5) vs ATM Wild-Type / Not Mutated (Tamoxifen) (235).
+- **[StudyView — Tamoxifen-Treated, Mutation-Profiled Cohort (240 samples)](https://www.cbioportal.org/study?id=brca_tcga_pan_can_atlas_2018#filterJson=%7B%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%5D%2C%22patientTreatmentFilters%22%3A%7B%22filters%22%3A%5B%7B%22filters%22%3A%5B%7B%22treatment%22%3A%22Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Doxorubicin%20%2B%20Cyclophosphamide%20%2B%20Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Anastrozole%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Leuprolide%20%2B%20Goserelin%22%7D%5D%7D%5D%7D%7D)**
+- **[StudyView — ATM Mutated (Tamoxifen) Group (5 samples)](https://www.cbioportal.org/study?id=brca_tcga_pan_can_atlas_2018#filterJson=%7B%22studyIds%22%3A%5B%22brca_tcga_pan_can_atlas_2018%22%5D%2C%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%5D%2C%22patientTreatmentFilters%22%3A%7B%22filters%22%3A%5B%7B%22filters%22%3A%5B%7B%22treatment%22%3A%22Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Doxorubicin%20%2B%20Cyclophosphamide%20%2B%20Tamoxifen%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Anastrozole%22%7D%2C%7B%22treatment%22%3A%22Tamoxifen%20%2B%20Leuprolide%20%2B%20Goserelin%22%7D%5D%7D%5D%7D%2C%22geneFilters%22%3A%5B%7B%22geneQueries%22%3A%5B%5B%7B%22hugoGeneSymbol%22%3A%22ATM%22%7D%5D%5D%2C%22molecularProfileIds%22%3A%5B%22brca_tcga_pan_can_atlas_2018_mutations%22%5D%7D%5D%7D)**
+
+**Next steps you can explore:**
+- Compare **survival** (OS/DFS/PFS) or **clinical attributes** (e.g., PAM50 `SUBTYPE`) between these same two tamoxifen-treated groups in Group Comparison.
+- Restrict the cohort strictly to `Tamoxifen` monotherapy records (excluding the 5 combination-regimen patients), or define `ATM` alteration to include `ATM` deep deletions alongside mutations.

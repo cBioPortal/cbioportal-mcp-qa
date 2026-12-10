@@ -1,0 +1,324 @@
+Q (gemini-4-neon): In the TCGA PanCancer Atlas ovarian cancer study, do samples with TP53 truncating mutations have significantly lower TP53 mRNA expression compared to wild-type samples?
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ read_guide
+{"uri": "cbioportal://statistical-tests-guide"}
+
+◀ result
+null
+
+▶ read_guide
+{"uri": "cbioportal://common-pitfalls#16"}
+
+◀ result
+### 16. SILENT QUERY SUBSTITUTION ("did you mean...")
+
+When the user's wording differs from canonical terminology (e.g. "V600V" looks like "V600E" with a typo, or "point mutation" sounds like "missense"), it is forbidden to silently rewrite the question and answer the rewritten version. Doing so produces an answer that looks confident but is for a different question — the user cannot tell what was changed.
+
+#### ❌ Wrong: silently substitute
+
+> User: *"Find patients in colorectal cancer with the V600V alteration in BRAF"*
+> Agent: *(internally treats this as V600E)* "I found 412 samples with BRAF V600E in colorectal studies..."
+
+> User: *"What is the most prevalent TP53 mutation in uterine cancer that is not a point mutation?"*
+> Agent: *(internally treats "point mutation" = "missense", silently excludes only missense)* "The most prevalent non-missense TP53 mutation is..."
+
+#### ✅ Correct: answer the literal question, flag any normalization
+
+For an unusual-looking variant the user may have typed deliberately:
+- Query for what was asked, literally.
+- If 0 rows come back, **explain *why* zero is the expected answer** before suggesting a likely-intended alternative. For synonymous variants (e.g. BRAF V600V, TP53 R175R), the explanation is: *cBioPortal's mutation tables filter out synonymous (silent) variants in most studies, so 0 hits means "filtered upstream", not "no such variant exists in any patient"*. Then ask: *"Did you mean V600E (the canonical activating variant)? Or would you like me to look for V600V in the studies that do retain synonymous calls?"*
+- If the wording is ambiguous (e.g. "point mutation"), ask the user which definition they meant before querying — do not pick one silently.
+
+#### Mutation-type terminology mapping (use this to disambiguate)
+
+| User says | Canonical definition | `mutation_type` filter |
+|---|---|---|
+| "point mutation" | Any SNV (single-nucleotide variant) — includes missense, nonsense, synonymous, splice-site SNVs | `mutation_type IN ('Missense_Mutation','Nonsense_Mutation','Silent','Splice_Site')` — **but ask the user to confirm scope first** |
+| "missense" | Single amino-acid substitution that changes the protein | `mutation_type = 'Missense_Mutation'` |
+| "nonsense" / "stop-gain" | Premature stop codon | `mutation_type = 'Nonsense_Mutation'` |
+| "synonymous" / "silent" | Nucleotide change with no amino-acid change | `mutation_type = 'Silent'` (**often filtered out of public datasets** — see below) |
+| "splice site" | Mutation in canonical splice acceptor/donor | `mutation_type = 'Splice_Site'` |
+| "frameshift" | Indel changing reading frame | `mutation_type IN ('Frame_Shift_Ins','Frame_Shift_Del')` |
+| "indel" / "in-frame" | In-frame insertion or deletion | `mutation_type IN ('In_Frame_Ins','In_Frame_Del')` |
+| "truncating" | Anything that disrupts the protein early | `mutation_type IN ('Nonsense_Mutation','Frame_Shift_Ins','Frame_Shift_Del','Splice_Site','Nonstop_Mutation')` |
+
+**Synonymous-variant filter.** … (783 more chars)
+
+▶ list_studies
+{"search": "ovarian tcga"}
+
+◀ result
+[{"cancer_study_identifier":"ov_tcga","name":"Ovarian Serous Cystadenocarcinoma (TCGA, Firehose Legacy)","type_of_cancer_id":"hgsoc","sample_count":617,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=ov_tcga"},{"cancer_study_identifier":"hgsoc_tcga_gdc","name":"High-Grade Serous Ovarian Cancer (TCGA GDC, 2025)","type_of_cancer_id":"hgsoc","sample_count":604,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=hgsoc_tcga_gdc"},{"cancer_study_identifier":"ov_tcga_pan_can_atlas_2018","name":"Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)","type_of_cancer_id":"hgsoc","sample_count":585,"has_guide":true,"url":"https://www.cbioportal.org/study/summary?id=ov_tcga_pan_can_atlas_2018"},{"cancer_study_identifier":"ov_tcga_pub","name":"Ovarian Serous Cystadenocarcinoma (TCGA, Nature 2011)","type_of_cancer_id":"hgsoc","sample_count":489,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=ov_tcga_pub"},{"cancer_study_identifier":"mixed_msk_tcga_2021","name":"RAD51B Associated Mixed Cancers (MSK, NPJ Breast Cancer 2021)","type_of_cancer_id":"mixed","sample_count":17,"has_guide":false,"url":"https://www.cbioportal.org/study/summary?id=mixed_msk_tcga_2021"}]
+
+▶ read_guide
+{"uri": "cbioportal://study-guide/ov_tcga_pan_can_atlas_2018"}
+
+◀ result
+# Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)
+
+**Study ID:** `ov_tcga_pan_can_atlas_2018`
+
+See `_tcga_pancan_template.md` for common TCGA clinical attributes.
+
+## Study-Specific Attributes
+
+### Histology
+| Attribute | Description | Values (samples) |
+|-----------|-------------|--------|
+| `GRADE` | Histologic grade | G3 400, G2 65, GX 7, G1 5, GB 2, G4 1, blank 105 |
+| `CANCER_TYPE_DETAILED` | Histology | Serous Ovarian Cancer (all 585) |
+
+### Not available in this study
+- **Platinum sensitivity and residual disease**: no treatment-response or surgical-outcome attributes. Survival (`OS_*`, `PFS_*`, `DFS_*`, `DSS_*`) is the only outcome data.
+- **BRCA / HRD status**: no clinical status attributes. Derive BRCA1/BRCA2 status from mutation (somatic calls only) and CNA data; there is no HRD score.
+- `AJCC_PATHOLOGIC_TUMOR_STAGE` is blank for all samples. `SUBTYPE` is `OV` (177) or blank (408) and carries no molecular subtype.
+
+## Key Genes
+| Gene | Frequency | Notes |
+|------|-----------|-------|
+| TP53 | ~96% | Near-universal in high-grade serous |
+| BRCA1 | ~10% germline | PARP inhibitor sensitivity |
+| BRCA2 | ~6% germline | PARP inhibitor sensitivity |
+| NF1 | ~4% | RAS pathway |
+| RB1 | ~2% | Cell cycle |
+| CDK12 | ~3% | DNA repair |
+
+## Notes
+- High-grade serous ovarian cancer (HGSOC) is genomically distinct from other ovarian subtypes
+- TP53 is mutated in virtually all HGSOC
+- BRCA1/2 mutations (germline or somatic) predict PARP inhibitor response
+- HRD score predicts platinum and PARP sensitivity even without BRCA mutation
+- Copy number alterations more prominent than mutations (except TP53)
+
+
+▶ clickhouse_list_table_columns
+{"table": "genomic_event_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["hugo_gene_symbol","String","HUGO gene symbol (e.g., TP53, KRAS, BRAF). Use for gene-specific queries."],["entrez_gene_id","Int32",""],["gene_panel_stable_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_stable_id","LowCardinality(String)",""],["variant_type","LowCardinality(String)","Type of genomic event: \"mutation\" for SNVs/indels, \"cna\" for copy number alterations, \"structural_variant\" for SVs. Always filter by this."],["mutation_variant","String","Protein change notation (e.g., p.V600E, p.R175H). Use for specific variant queries. \"NA\" for non-mutation events."],["mutation_type","LowCardinality(String)",""],["mutation_status","LowCardinality(String)","For mutations: Somatic, Germline, UNKNOWN, or UNCALLED. Filter mutation_status != \"UNCALLED\" to exclude uncertain calls. Include all other statuses."],["driver_filter","LowCardinality(String)",""],["driver_filter_annotation","String",""],["driver_tiers_filter","LowCardinality(String)",""],["driver_tiers_filter_annotation","String",""],["cna_alteration","Nullable(Int8)","Copy number alteration: only 2 = amplification (AMP) and -2 = deep deletion (HOMDEL) are stored. Shallow deletion (-1), diploid (0) and gain (1) are not in this table; query genetic_alteration_derived WHERE profile_type = 'gistic' (alteration_value is a String, e.g. '-1'). NULL for non-CNA events."],["cna_cytoband","String",""],["sv_event_info","String",""],["patient_unique_id","String",""],["off_panel","Bool","Boolean: 1 = mutation outside gene panel coverage (off-panel), 0 = within panel (on-panel). Filter off_panel = 0 for reliable frequency calculations."]]}
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT DISTINCT profile_type, count(DISTINCT sample_unique_id) AS n_samples\nFROM genetic_alteration_derived\nWHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'TP53'\n  AND alteration_value NOT IN ('', 'NA')\n  AND toFloat64OrNull(alteration_value) IS NOT NULL\nGROUP BY profile_type\nORDER BY profile_type"}
+
+◀ result
+{"columns":["profile_type","n_samples"],"rows":[["gistic",572],["log2CNA",572],["protein_quantification",118],["protein_quantification_zscores",118],["rna_seq_v2_mrna",300],["rna_seq_v2_mrna_median_Zscores",300],["rna_seq_v2_mrna_median_all_sample_Zscores",300],["rppa",414],["rppa_Zscores",414]],"row_count":9}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT variant_type, mutation_type, mutation_status, cna_alteration, count() AS n_events, count(DISTINCT sample_unique_id) AS n_samples\nFROM genomic_event_derived\nWHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n  AND hugo_gene_symbol = 'TP53'\nGROUP BY variant_type, mutation_type, mutation_status, cna_alteration\nORDER BY variant_type, n_samples DESC"}
+
+◀ result
+{"columns":["variant_type","mutation_type","mutation_status","cna_alteration","n_events","n_samples"],"rows":[["cna","NA","NA",2,7,7],["cna","NA","NA",-2,2,2],["mutation","Missense_Mutation",".",null,229,227],["mutation","Nonsense_Mutation",".",null,43,43],["mutation","Frame_Shift_Del",".",null,43,43],["mutation","Splice_Site",".",null,34,34],["mutation","Frame_Shift_Ins",".",null,19,18],["mutation","In_Frame_Del",".",null,11,11],["mutation","Splice_Region",".",null,2,2],["mutation","In_Frame_Ins",".",null,1,1],["structural_variant","NA","SOMATIC",null,1,1]],"row_count":11}
+
+▶ resolve_and_route
+{"studyIds": ["ov_tcga_pan_can_atlas_2018"]}
+
+◀ result
+{"success":true,"message":"Found 1 study. Use the metadata to call the appropriate navigation tool(s).","data":{"totalCount":1,"studiesWithMetadata":[{"studyId":"ov_tcga_pan_can_atlas_2018","name":"Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":585,"studyViewUrl":"https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018","metadata":{"clinicalAttributeIds":["AGE","AJCC_PATHOLOGIC_TUMOR_STAGE","AJCC_STAGING_EDITION","ANEUPLOIDY_SCORE","BUFFA_HYPOXIA_SCORE","CANCER_TYPE","CANCER_TYPE_ACRONYM","CANCER_TYPE_DETAILED","DAYS_LAST_FOLLOWUP","DAYS_TO_BIRTH","DAYS_TO_INITIAL_PATHOLOGIC_DIAGNOSIS","DFS_MONTHS","DFS_STATUS","DSS_MONTHS","DSS_STATUS","ETHNICITY","FORM_COMPLETION_DATE","FRACTION_GENOME_ALTERED","GENETIC_ANCESTRY_LABEL","GRADE","HISTORY_NEOADJUVANT_TRTYN","ICD_10","ICD_O_3_HISTOLOGY","ICD_O_3_SITE","INFORMED_CONSENT_VERIFIED","IN_PANCANPATHWAYS_FREEZE","MSI_SCORE_MANTIS","MSI_SENSOR_SCORE","MUTATION_COUNT","NEW_TUMOR_EVENT_AFTER_INITIAL_TREATMENT","ONCOTREE_CODE","OS_MONTHS","OS_STATUS","OTHER_PATIENT_ID","PATH_M_STAGE","PATH_N_STAGE","PATH_T_STAGE","PERSON_NEOPLASM_CANCER_STATUS","PFS_MONTHS","PFS_STATUS","PRIMARY_LYMPH_NODE_PRESENTATION_ASSESSMENT","PRIOR_DX","RACE","RADIATION_THERAPY","RAGNUM_HYPOXIA_SCORE","SAMPLE_COUNT","SAMPLE_TYPE","SEX","SOMATIC_STATUS","SUBTYPE","TBL_SCORE","TISSUE_PROSPECTIVE_COLLECTION_INDICATOR","TISSUE_RETROSPECTIVE_COLLECTION_INDICATOR","TISSUE_SOURCE_SITE","TISSUE_SOURCE_SITE_CODE","TMB_NONSYNONYMOUS","TUMOR_TISSUE_SITE","TUMOR_TYPE","WEIGHT","WINTER_HYPOXIA_SCORE"],"molecularProfileIds":["ov_tcga_pan_can_atlas_2018_gistic","ov_tcga_pan_can_atlas_2018_log2CNA","ov_tcga_pan_can_atlas_2018_mutations","ov_tcga_pan_can_atlas_2018_protein_quantification","ov_tcga_pan_can_atlas_2018_protein_quantification_zscores","ov_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","ov_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","ov_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","ov_tcga_pan_can_atlas_2018_rppa","ov_tcga_pan_can_atlas_2018_rppa_Zscores","ov_tcga_pan_can_atlas_2018_structural_variants"],"genericAssayProfiles":["ov_tcga_pan_can_atlas_2018_armlevel_cna","ov_tcga_pan_can_atlas_2018_genetic_ancestry","ov_tcga_pan_can_atlas_2018_methylation_hm27_hm450_merge","ov_tcga_pan_can_atlas_2018_methylation_hm450","ov_tcga_pan_can_atlas_2018_phosphoprotein_quantification"],"heatmapProfileIds":["ov_tcga_pan_can_atlas_2018_protein_quantification_zscores","ov_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_Zscores","ov_tcga_pan_can_atlas_2018_rna_seq_v2_mrna_median_all_sample_Zscores","ov_tcga_pan_can_atlas_2018_rppa_Zscores"],"availableComparisonTabs":["overlap","clinical","survival","alterations","mutations","mrna","protein","generic_assay_armlevel_cna","generic_assay_genetic_ancestry","generic_assay_methylation","generic_assay_phosphosite_quantification"]}}]}}
+
+▶ read_guide
+{"uri": "cbioportal://mutation-frequency-guide"}
+
+◀ result
+null
+
+▶ clickhouse_list_tables
+{}
+
+◀ result
+{"tables":["cancer_study","cancer_study_query_preferences","cancer_study_tags","clinical_attribute_counts","clinical_attribute_meta","clinical_data_derived","clinical_event_data_derived","clinical_event_derived","cna_panel_gene_coverage","cna_wes_coverage","co_altered_genes_in_study","gene","gene_alteration_frequency_by_cancer_type","gene_cna_distribution_in_study","gene_mutation_frequency_by_cancer_type","gene_mutation_frequency_in_studies","gene_mutation_frequency_in_study","gene_mutation_variants_in_study","gene_pair_coexpression","gene_panel_to_gene_derived","generic_assay_data_derived","generic_assay_meta_derived","generic_assay_profile_entity_derived","genetic_alteration_derived","genetic_profile","genomic_event_derived","mutation_derived","mutation_panel_gene_coverage","mutation_wes_coverage","resource","resource_definition","sample_derived","sample_list_members","sample_to_gene_panel_derived","sv_panel_gene_coverage","sv_wes_coverage","top_cna_genes_in_study","top_mutated_genes_in_cohort","top_mutated_genes_in_study","top_sv_genes_in_study","treatment_counts_in_study","treatment_event_agents","treatment_regimens_in_study","type_of_cancer"]}
+
+▶ clickhouse_list_table_columns
+{"table": "sample_list_members"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["cancer_study_identifier","String",""],["list_stable_id","String",""],["list_name","String",""],["category","String",""],["sample_unique_id","String",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "sample_to_gene_panel_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["alteration_type","LowCardinality(String)",""],["gene_panel_id","LowCardinality(String)",""],["cancer_study_identifier","LowCardinality(String)",""],["genetic_profile_id","LowCardinality(String)",""]]}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT alteration_type, gene_panel_id, count(DISTINCT sample_unique_id) AS n_samples\nFROM sample_to_gene_panel_derived\nWHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\nGROUP BY alteration_type, gene_panel_id\nORDER BY alteration_type, gene_panel_id"}
+
+◀ result
+{"columns":["alteration_type","gene_panel_id","n_samples"],"rows":[["COPY_NUMBER_ALTERATION","WES",572],["GENERIC_ASSAY","WES",585],["MRNA_EXPRESSION","WES",300],["MUTATION_EXTENDED","WES",523],["PROTEIN_LEVEL","WES",417],["STRUCTURAL_VARIANT","WES",523]],"row_count":6}
+
+▶ clickhouse_run_select_query
+{"query": "WITH\nmut_profiled AS (\n    SELECT DISTINCT sample_unique_id\n    FROM sample_to_gene_panel_derived\n    WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n      AND alteration_type = 'MUTATION_EXTENDED'\n),\nmrna_rsem AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS rsem\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol = 'TP53'\n      AND profile_type = 'rna_seq_v2_mrna'\n      AND alteration_value NOT I…"}
+
+◀ result
+{"columns":["tp53_group","n_samples","mean_log2_rsem","sd_log2_rsem","median_log2_rsem","q1_log2_rsem","q3_log2_rsem","mean_rsem","median_rsem","mean_zscore","median_zscore"],"rows":[["Non-truncating mutation (missense/in-frame/splice_region)",116,11.741,0.653,11.706,11.324,12.165,3785.8,3340.7,0.691,0.667],["Wild-type (no TP53 mutation, AMP/HOMDEL, or SV)",98,10.768,1.348,11.34,9.424,11.776,2414.8,2590.9,-0.013,0.401],["Truncating mutation",77,9.298,0.928,9.097,8.717,9.686,805.6,546.5,-1.076,-1.221]],"row_count":3}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT list_stable_id, list_name, category, count(DISTINCT sample_unique_id) AS n_samples\nFROM sample_list_members\nWHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\nGROUP BY list_stable_id, list_name, category\nORDER BY list_stable_id"}
+
+◀ result
+{"columns":["list_stable_id","list_name","category","n_samples"],"rows":[["ov_tcga_pan_can_atlas_2018_3way_complete","Complete samples","all_cases_with_mutation_and_cna_and_mrna_data",201],["ov_tcga_pan_can_atlas_2018_all","All samples","all_cases_in_study",585],["ov_tcga_pan_can_atlas_2018_cna","Samples with CNA data","all_cases_with_cna_data",572],["ov_tcga_pan_can_atlas_2018_cnaseq","Samples with mutation and CNA data","all_cases_with_mutation_and_cna_data",398],["ov_tcga_pan_can_atlas_2018_log2CNA","Samples with log2 copy-number data","all_cases_with_log2_cna_data",572],["ov_tcga_pan_can_atlas_2018_methylation_all","Samples with methylation data","all_cases_with_methylation_data",584],["ov_tcga_pan_can_atlas_2018_methylation_hm450","Samples with methylation data (HM450)","all_cases_with_methylation_data",10],["ov_tcga_pan_can_atlas_2018_phosphoprotein_quantification","Samples with phosphoprotein quantification data (mass spectrometry by CPTAC)","other",68],["ov_tcga_pan_can_atlas_2018_protein_quantification","Samples with protein data (Mass Spec)","other",121],["ov_tcga_pan_can_atlas_2018_rna_seq_v2_mrna","Samples with mRNA data (RNA Seq V2)","all_cases_with_mrna_rnaseq_data",300],["ov_tcga_pan_can_atlas_2018_rppa","Samples with protein data (RPPA)","all_cases_with_rppa_data",414],["ov_tcga_pan_can_atlas_2018_sequenced","Samples with mutation data","all_cases_with_mutation_data",523],["ov_tcga_pan_can_atlas_2018_sv","Samples with SV data","all_cases_with_sv_data",523]],"row_count":13}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    count(DISTINCT sample_unique_id) AS samples_with_any_mutation\nFROM genomic_event_derived\nWHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n  AND variant_type = 'mutation'"}
+
+◀ result
+{"columns":["samples_with_any_mutation"],"rows":[[409]],"row_count":1}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT\n    alteration_type,\n    count(DISTINCT sample_unique_id) AS n_samples\nFROM sample_to_gene_panel_derived\nWHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n  AND sample_unique_id IN (\n      SELECT sample_unique_id\n      FROM genetic_alteration_derived\n      WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n        AND hugo_gene_symbol = 'TP53'\n        AND profile_type = 'rna_seq_v2_mrna'\n        AND alteration_value NOT IN ('', 'NA')\n  )\nGROUP BY alteration_type\nORDER BY alterati…"}
+
+◀ result
+{"columns":["alteration_type","n_samples"],"rows":[["COPY_NUMBER_ALTERATION",295],["GENERIC_ASSAY",300],["MRNA_EXPRESSION",300],["MUTATION_EXTENDED",291],["PROTEIN_LEVEL",238],["STRUCTURAL_VARIANT",291]],"row_count":6}
+
+▶ clickhouse_run_select_query
+{"query": "WITH\nmut_profiled AS (\n    SELECT DISTINCT sample_unique_id\n    FROM sample_to_gene_panel_derived\n    WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n      AND alteration_type = 'MUTATION_EXTENDED'\n),\ncomplete_3way AS (\n    SELECT DISTINCT sample_unique_id\n    FROM sample_list_members\n    WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n      AND list_stable_id = 'ov_tcga_pan_can_atlas_2018_3way_complete'\n),\nmrna_rsem AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_valu…"}
+
+◀ result
+{"columns":["tp53_group","in_3way_complete","has_any_gene_mut","n_samples","mean_log2_rsem","sd_log2_rsem","median_log2_rsem"],"rows":[["Non-truncating mutation",1,1,113,11.751,0.657,11.714],["Truncating mutation",1,1,77,9.298,0.928,9.097],["No TP53 alteration",1,1,11,10.663,1.649,11.145],["Non-truncating mutation",0,1,3,11.345,0.334,11.33],["No TP53 alteration",0,1,1,12.119,NaN,12.119],["No TP53 alteration",0,0,86,10.765,1.315,11.34]],"row_count":6}
+
+▶ clickhouse_run_select_query
+{"query": "WITH\ncomplete_3way AS (\n    SELECT DISTINCT sample_unique_id\n    FROM sample_list_members\n    WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n      AND list_stable_id = 'ov_tcga_pan_can_atlas_2018_3way_complete'\n),\nmrna_rsem AS (\n    SELECT sample_unique_id, toFloat64OrNull(alteration_value) AS rsem\n    FROM genetic_alteration_derived\n    WHERE cancer_study_identifier = 'ov_tcga_pan_can_atlas_2018'\n      AND hugo_gene_symbol = 'TP53'\n      AND profile_type = 'rna_seq_v2_mrna'\n      AND alterati…"}
+
+◀ result
+{"columns":["tp53_group","n_samples","mean_log2_rsem","sd_log2_rsem","median_log2_rsem","q1_log2_rsem","q3_log2_rsem","mean_rsem","median_rsem","mean_zscore","sd_zscore","median_zscore"],"rows":[["TP53 non-truncating mutation",113,11.751,0.657,11.714,11.346,12.201,3816.1,3357.4,0.699,0.475,0.672],["TP53 truncating mutation",77,9.298,0.928,9.097,8.717,9.686,805.6,546.5,-1.076,0.672,-1.221],["TP53 wild-type",11,10.663,1.649,11.145,9.038,11.787,2606.4,2263.3,-0.089,1.193,0.26]],"row_count":3}
+
+▶ get_studyviewfilter_options
+{"geneSpecificQueries": [{"hugoGeneSymbol": "TP53", "profileType": "mutations"}], "studyId": "ov_tcga_pan_can_atlas_2018"}
+
+◀ result
+{"success":true,"message":"Successfully retrieved StudyView filter options","data":{"studyId":"ov_tcga_pan_can_atlas_2018","geneSpecificCounts":[{"hugoGeneSymbol":"TP53","profileType":"mutations","counts":[{"value":"Frame_Shift_Del","label":"Frame Shift Del","count":43},{"value":"Frame_Shift_Ins","label":"Frame Shift Ins","count":19},{"value":"In_Frame_Del","label":"In Frame Del","count":11},{"value":"In_Frame_Ins","label":"In Frame Ins","count":1},{"value":"Missense_Mutation","label":"Missense Mutation","count":229},{"value":"Nonsense_Mutation","label":"Nonsense Mutation","count":43},{"value":"Splice_Region","label":"Splice Region","count":2},{"value":"Splice_Site","label":"Splice Site","count":34}]}]}}
+
+▶ navigate_to_group_comparison
+{"groups": [{"name": "TP53 Truncating", "studyViewFilter": {"mutationDataFilters": [{"categorization": "MUTATION_TYPE", "hugoGeneSymbol": "TP53", "profileType": "mutations", "values": [[{"value": "Nonsense_Mutation"}, {"value": "Frame_Shift_Del"}, {"value": "Frame_Shift_Ins"}, {"value": "Splice_Site"}]]}]}}, {"name": "TP53 Wild-Type", "studyViewFilter": {"mutationDataFilters": [{"categorization": "MUTATED", "hugoGeneSymbol": "TP53", "profileType": "mutations", "values": [[{"value": "NOT_MUTATED"}]]}]}}], "studyIds": ["ov_tcga_pan_can_atlas_2018"], "studyViewFilter": {"caseLists": [["ov_tcga_pan_can_atlas_2018_3way_complete"]]}, "tab": "mrna"}
+
+◀ result
+{"success":false,"error":"No samples found for group \"TP53 Truncating\" — filter may be too restrictive","details":{}}
+
+▶ navigate_to_results_view
+{"caseSetId": "ov_tcga_pan_can_atlas_2018_3way_complete", "genes": ["TP53"], "plotsHorzSelection": {"dataType": "MUTATION_EXTENDED", "mutationCountBy": "MutationType", "selectedDataSourceOption": "mutations", "selectedGeneOption": "TP53"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "logScale": "true", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "TP53"}, "studyIds": ["ov_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/plots?cancer_study_list=ov_tcga_pan_can_atlas_2018&gene_list=TP53&case_set_id=ov_tcga_pan_can_atlas_2018_3way_complete&plots_horz_selection=%7B%22selectedGeneOption%22%3A%227157%22%2C%22dataType%22%3A%22MUTATION_EXTENDED%22%2C%22selectedDataSourceOption%22%3A%22mutations%22%2C%22mutationCountBy%22%3A%22MutationType%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%227157%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","url":"https://www.cbioportal.org/results/plots?cancer_study_list=ov_tcga_pan_can_atlas_2018&gene_list=TP53&case_set_id=ov_tcga_pan_can_atlas_2018_3way_complete&plots_horz_selection=%7B%22selectedGeneOption%22%3A%227157%22%2C%22dataType%22%3A%22MUTATION_EXTENDED%22%2C%22selectedDataSourceOption%22%3A%22mutations%22%2C%22mutationCountBy%22%3A%22MutationType%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%227157%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","data":{"studyIds":["ov_tcga_pan_can_atlas_2018"],"studies":[{"studyId":"ov_tcga_pan_can_atlas_2018","name":"Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)","sampleCount":585}],"genes":["TP53"],"caseSetId":"ov_tcga_pan_can_atlas_2018_3way_complete","pageDescription":"Scatter/box plots: TP53 mRNA expression (y-axis) by TP53 mutation (x-axis)."}}
+
+▶ navigate_to_group_comparison
+{"groups": [{"name": "TP53 Truncating", "studyViewFilter": {"mutationDataFilters": [{"categorization": "MUTATION_TYPE", "hugoGeneSymbol": "TP53", "profileType": "mutations", "values": [[{"value": "Nonsense_Mutation"}, {"value": "Frame_Shift_Del"}, {"value": "Frame_Shift_Ins"}, {"value": "Splice_Site"}]]}]}}, {"name": "TP53 Wild-Type (No Mutation)", "studyViewFilter": {"mutationDataFilters": [{"categorization": "MUTATED", "hugoGeneSymbol": "TP53", "profileType": "mutations", "values": [[{"value": "NOT_MUTATED"}]]}]}}], "studyIds": ["ov_tcga_pan_can_atlas_2018"], "studyViewFilter": {"genomicProfiles": [["mutations"], ["rna_seq_v2_mrna"]]}, "tab": "mrna"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/comparison/mrna?comparisonId=6b1a3281b1971a03c3aa88b5","url":"https://www.cbioportal.org/comparison/mrna?comparisonId=6b1a3281b1971a03c3aa88b5","data":{"description":"Group comparison (2 custom groups)","studies":["ov_tcga_pan_can_atlas_2018"],"totalGroups":2,"groups":[{"name":"TP53 Truncating","sampleCount":77},{"name":"TP53 Wild-Type (No Mutation)","sampleCount":98}],"studyViewUrl":"https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018#filterJson=%7B%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%2C%5B%22rna_seq_v2_mrna%22%5D%5D%7D","groupUrls":[{"groupName":"TP53 Truncating","url":"https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018#filterJson=%7B%22studyIds%22%3A%5B%22ov_tcga_pan_can_atlas_2018%22%5D%2C%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%2C%5B%22rna_seq_v2_mrna%22%5D%5D%2C%22mutationDataFilters%22%3A%5B%7B%22categorization%22%3A%22MUTATION_TYPE%22%2C%22hugoGeneSymbol%22%3A%22TP53%22%2C%22profileType%22%3A%22mutations%22%2C%22values%22%3A%5B%5B%7B%22value%22%3A%22Nonsense_Mutation%22%7D%2C%7B%22value%22%3A%22Frame_Shift_Del%22%7D%2C%7B%22value%22%3A%22Frame_Shift_Ins%22%7D%2C%7B%22value%22%3A%22Splice_Site%22%7D%5D%5D%7D%5D%7D"},{"groupName":"TP53 Wild-Type (No Mutation)","url":"https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018#filterJson=%7B%22studyIds%22%3A%5B%22ov_tcga_pan_can_atlas_2018%22%5D%2C%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%2C%5B%22rna_seq_v2_mrna%22%5D%5D%2C%22mutationDataFilters%22%3A%5B%7B%22categorization%22%3A%22MUTATED%22%2C%22hugoGeneSymbol%22%3A%22TP53%22%2C%22profileType%22%3A%22mutations%22%2C%22values%22%3A%5B%5B%7B%22value%22%3A%22NOT_MUTATED%22%7D%5D%5D%7D%5D%7D"}],"pageDescription":"mRNA expression for all genes compared across TP53 Truncating (77) vs TP53 Wild-Type (No Mutation) (98)."}}
+
+═ answer (success)
+In **Ovarian Serous Cystadenocarcinoma (TCGA, PanCancer Atlas)** (585 total samples; 300 with RNA-Seq v2 mRNA expression), samples with **TP53 truncating mutations** show **numerically lower TP53 mRNA expression** than **TP53 wild-type** samples (as well as lower expression than non-truncating TP53-mutant samples). However, I cannot compute a p-value or confirm statistical significance directly — below are the descriptive statistics (sample-level) and direct cBioPortal links to run the formal test.
+
+### Descriptive Summary of TP53 mRNA Expression (Sample-Level)
+
+Truncating mutations are defined here as nonsense, frameshift deletion, frameshift insertion, and splice-site mutations (no nonstop mutations occur in TP53 in this study). None of the TP53 unmutated samples in either cohort below carry a TP53 amplification, deep deletion, or structural variant.
+
+#### 1. Complete Samples (Mutation + CNA + mRNA Profiled; n = 201 samples)
+This is the cleanest cohort in this study: all 201 samples have verified somatic mutation calls, copy-number data, and RNA-Seq v2 mRNA expression (190/201, or 94.5%, carry a TP53 mutation).
+
+| TP53 Group | Samples (n / 201) | Mean `log2(RSEM+1)` (SD) | Median `log2(RSEM+1)` (IQR) | Median RSEM | Mean mRNA z-score (SD) | Median mRNA z-score |
+|---|---:|---:|---:|---:|---:|---:|
+| **TP53 truncating mutation** | 77 (38.3%) | 9.298 (0.928) | 9.097 (8.717–9.686) | 546.5 | −1.076 (0.672) | −1.221 |
+| **TP53 wild-type** (no mutation, AMP/HOMDEL, or SV) | 11 (5.5%) | 10.663 (1.649) | 11.145 (9.038–11.787) | 2,263.3 | −0.089 (1.193) | 0.260 |
+| *TP53 non-truncating mutation (missense, in-frame, splice region)* | *113 (56.2%)* | *11.751 (0.657)* | *11.714 (11.346–12.201)* | *3,357.4* | *0.699 (0.475)* | *0.672* |
+
+#### 2. All Mutation- and mRNA-Profiled Samples (n = 291 samples)
+Note that 291 of the 300 mRNA-profiled samples are listed as mutation-profiled, but **86 of those 291 have zero recorded mutations across all genes** (and 4 more have mutation calls but lack CNA data: 3 non-truncating, 1 wild-type). Including all 98 unmutated samples gives the same direction:
+- **TP53 truncating mutation (n = 77):** mean `log2(RSEM+1)` = **9.298** (SD 0.928), median = **9.097**; mean z-score = **−1.076**
+- **No TP53 alteration (n = 98):** mean `log2(RSEM+1)` = **10.768** (SD 1.348), median = **11.340**; mean z-score = **−0.013**
+
+---
+
+### Statistical Testing
+
+For a 2-group comparison of continuous RNA-Seq expression (`log2(RSEM + 1)`), the standard test (and cBioPortal's default in Group Comparison) is a **Student's t-test**. Because the verified TP53 wild-type group is small (n = 11) and has wider spread (SD 1.649), a non-parametric **Wilcoxon rank-sum (Mann-Whitney U) test** is also a useful sensitivity check.
+
+You can run the formal test directly in cBioPortal using the Group Comparison link below, or locally on the per-sample `log2(RSEM + 1)` values in:
+- **R:** `t.test(log2_rsem ~ group, data = df)` or `wilcox.test(log2_rsem ~ group, data = df)`
+- **Python:** `scipy.stats.ttest_ind(trunc, wt)` or `scipy.stats.mannwhitneyu(trunc, wt)`
+
+---
+
+### Explore & Run the Comparison in cBioPortal
+
+- **[Group Comparison — mRNA Tab (TP53 Truncating vs TP53 Wild-Type)](https://www.cbioportal.org/comparison/mrna?comparisonId=6b1a3281b1971a03c3aa88b5)** — mRNA expression for all genes compared across TP53 Truncating (77) vs TP53 Wild-Type (No Mutation) (98). *(Computes p-values and q-values automatically; uses all 291 mutation + mRNA profiled samples.)*
+  - Companion StudyView links: [Cohort overview (mutation + mRNA profiled)](https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018#filterJson=%7B%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%2C%5B%22rna_seq_v2_mrna%22%5D%5D%7D) · [TP53 Truncating group (n = 77)](https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018#filterJson=%7B%22studyIds%22%3A%5B%22ov_tcga_pan_can_atlas_2018%22%5D%2C%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%2C%5B%22rna_seq_v2_mrna%22%5D%5D%2C%22mutationDataFilters%22%3A%5B%7B%22categorization%22%3A%22MUTATION_TYPE%22%2C%22hugoGeneSymbol%22%3A%22TP53%22%2C%22profileType%22%3A%22mutations%22%2C%22values%22%3A%5B%5B%7B%22value%22%3A%22Nonsense_Mutation%22%7D%2C%7B%22value%22%3A%22Frame_Shift_Del%22%7D%2C%7B%22value%22%3A%22Frame_Shift_Ins%22%7D%2C%7B%22value%22%3A%22Splice_Site%22%7D%5D%5D%7D%5D%7D) · [TP53 Wild-Type (No Mutation) group (n = 98)](https://www.cbioportal.org/study?id=ov_tcga_pan_can_atlas_2018#filterJson=%7B%22studyIds%22%3A%5B%22ov_tcga_pan_can_atlas_2018%22%5D%2C%22genomicProfiles%22%3A%5B%5B%22mutations%22%5D%2C%5B%22rna_seq_v2_mrna%22%5D%5D%2C%22mutationDataFilters%22%3A%5B%7B%22categorization%22%3A%22MUTATED%22%2C%22hugoGeneSymbol%22%3A%22TP53%22%2C%22profileType%22%3A%22mutations%22%2C%22values%22%3A%5B%5B%7B%22value%22%3A%22NOT_MUTATED%22%7D%5D%5D%7D%5D%7D)
+- **[ResultsView — Plots Tab (Complete Samples, n = 201)](https://www.cbioportal.org/results/plots?cancer_study_list=ov_tcga_pan_can_atlas_2018&gene_list=TP53&case_set_id=ov_tcga_pan_can_atlas_2018_3way_complete&plots_horz_selection=%7B%22selectedGeneOption%22%3A%227157%22%2C%22dataType%22%3A%22MUTATION_EXTENDED%22%2C%22selectedDataSourceOption%22%3A%22mutations%22%2C%22mutationCountBy%22%3A%22MutationType%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%227157%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D)** — Scatter/box plots: TP53 mRNA expression (y-axis) by TP53 mutation (x-axis). *(Uses the 201-sample Complete case set so Truncating, Missense, Inframe, and Wild-Type are shown without the 86 zero-mutation samples.)*
+
+### Suggested Follow-Ups
+- Break down TP53 expression further by individual truncating class (nonsense vs. frameshift vs. splice site) or compare TP53 **protein (RPPA / mass spec)** levels across these same groups.
+- Export the per-sample TP53 `log2(RSEM + 1)` values for the 77 truncating and 11 verified wild-type samples so you can run `t.test` / `wilcox.test` directly in R or Python.

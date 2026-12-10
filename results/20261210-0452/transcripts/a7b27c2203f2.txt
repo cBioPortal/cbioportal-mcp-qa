@@ -1,0 +1,169 @@
+Q (gemini-4-neon): show me EGFR expression across cancer types
+
+▶ read_guide
+{"uri": "cbioportal://gene-expression-guide"}
+
+◀ result
+# Gene Expression Analysis Guide
+
+This guide covers continuous-value genomic data: gene **expression**, **copy number** values, **methylation**, and related profile types. Mutation/CNA/SV *frequency* analysis lives in `cbioportal://mutation-frequency-guide`.
+
+## Where this data lives
+
+Continuous per-sample-per-gene values are stored in `genetic_alteration_derived`:
+
+| Column | Description |
+|---|---|
+| `sample_unique_id` | `<study>_<sample_stable_id>` |
+| `cancer_study_identifier` | study scope |
+| `hugo_gene_symbol` | gene |
+| `profile_type` | which assay/normalization (see below) |
+| `alteration_value` | the actual value — stored as Nullable(String); cast with `toFloat64OrNull` |
+
+`alteration_value` is a string because the same column hosts many different value scales. The `''` and `'NA'` sentinels mean "missing"; always filter them out and use `toFloat64OrNull(alteration_value) IS NOT NULL` for downstream math.
+
+## Discovering profile types for a study
+
+Different studies expose different profile types depending on what assays were run and how the data was normalized. Always check what a specific study supports before picking one:
+
+```sql
+SELECT DISTINCT profile_type
+FROM genetic_alteration_derived
+WHERE cancer_study_identifier = 'brca_metabric'
+ORDER BY profile_type;
+```
+
+Common values across the public portal:
+
+| Family | Profile types |
+|---|---|
+| mRNA expression | `rna_seq_v2_mrna`, `rna_seq_v2_mrna_median_Zscores`, `rna_seq_v2_mrna_median_all_sample_Zscores` (TCGA PanCancer Atlas), `mrna`, `mrna_median_Zscores`, `mrna_seq_v2_rsem`, `mrna_seq_v2_rsem_Zscores`, `mrna_seq_cpm`, `mrna_seq_fpkm`, `mrna_U133`, `mrna_outliers` |
+| Copy number (continuous) | `cna`, `linear_CNA`, `log2CNA`, `cna_consensus`, `cna_rae`, `gistic` |
+| Methylation | `methylation_hm27`, `methylation_hm450`, `methylation_epic`, `methylation_promoters_rrbs` |
+| miRNA | `mirna`, `mirna_median_Zscores` |
+| Protein | `protein_quantification`, `protein_level`, `RPPA` |
+
+**Z-score vs raw choice.** When the user asks "is X correlated with Y", either works for Spearman (rank-based) — Pearson would care. Default to the non-Z-score variant if both exist, and call out which one in the response.
+
+## Canonical recipe — Spearman correlation between two genes
+
+```sql
+SELECT *
+FROM gene_pair_coexpression(
+    study        = 'brca_metabric',
+    gene_a       = 'TP53',
+    gene_b       = 'MYC',
+    profile_type = 'mrna'
+);
+```
+
+Returns one row: `(gene_a, gene_b, profile_type, spearman_correlation, num_samples)`.
+
+- `spearman_correlation` in [−1, 1]; `NULL` when fewer than 3 valid paired samples.
+- Mirrors cbioportal-backend's `ClickhouseCoExpressionMapper.getCoExpressions`, simplified to a pair lookup (the backend computes one ref gene vs ALL other genes for the coexpression page; here the agent asks about a specific pair).
+
+### Verified examples
+
+| Study | gene_a | gene_b | profile_type | spearman | n |
+|---|---|---|---|---|---|
+| `brca_metabric` | TP53 | MYC | `mrna` | 0.118 | 1980 |
+|  … (4931 more chars)
+
+▶ clickhouse_list_table_columns
+{"table": "genetic_alteration_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["sample_unique_id","String",""],["cancer_study_identifier","LowCardinality(String)",""],["hugo_gene_symbol","String",""],["profile_type","LowCardinality(String)",""],["alteration_value","Nullable(String)",""]]}
+
+▶ clickhouse_list_table_columns
+{"table": "clinical_data_derived"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["internal_id","Int32",""],["sample_unique_id","String","Globally unique sample ID: cancer_study_identifier + \"_\" + sample.stable_id. Empty for patient-level attributes. Use this for sample filtering and joins."],["patient_unique_id","String","Globally unique patient ID: cancer_study_identifier + \"_\" + patient.stable_id. Present for both sample and patient-level attributes."],["attribute_name","LowCardinality(String)","Clinical attribute name (e.g., SAMPLE_TYPE, CANCER_TYPE, AGE, OS_MONTHS). Use with attribute_value for filtering. AGE may be floored or capped for de-identification (e.g. all children recorded as 18, or everyone 89+ recorded as 89 or 90): before age statistics check for a pile-up at the min/max, and if present compute age from DAYS_TO_BIRTH (-days / 365.25)."],["attribute_value","String","Value of the clinical attribute (String). For SAMPLE_TYPE: Primary, Metastasis, Local Recurrence, Unknown. Missing values are empty strings, so use toFloat64OrNull(attribute_value) for numeric comparisons — CAST fails on them."],["cancer_study_identifier","LowCardinality(String)",""],["type","LowCardinality(String)","Data level: \"sample\" for sample-level attributes (e.g., SAMPLE_TYPE), \"patient\" for patient-level attributes (e.g., AGE, OS_MONTHS)."]]}
+
+▶ clickhouse_list_table_columns
+{"table": "cancer_study_query_preferences"}
+
+◀ result
+{"fields":["name","type","comment"],"columns":[["preference_name","LowCardinality(String)","Named purpose. See SELECT DISTINCT preference_name FROM cancer_study_query_preferences for what this deployment loaded."],["cancer_study_identifier","String","cancer_study.cancer_study_identifier — join key"],["notes","String","Why this study is recommended for this preference"]]}
+
+▶ clickhouse_run_select_query
+{"query": "WITH cohort AS (\n    SELECT cancer_study_identifier FROM cancer_study_query_preferences WHERE preference_name = 'pan_cancer_tcga'\n),\nct AS (\n    SELECT sample_unique_id, attribute_value AS cancer_type\n    FROM clinical_data_derived\n    WHERE attribute_name = 'CANCER_TYPE' AND cancer_study_identifier IN (SELECT cancer_study_identifier FROM cohort)\n)\nSELECT ct.cancer_type,\n       count() AS samples,\n       round(median(log2(toFloat64OrNull(g.alteration_value) + 1)), 2) AS median_log2_rsem,\n       round(quanti…"}
+
+◀ result
+{"columns":["cancer_type","samples","median_log2_rsem","p90_log2_rsem"],"rows":[["Glioblastoma",160,11.93,15.0],["Glioma",514,11.24,13.05],["Head and Neck Cancer",515,11.5,12.98],["Renal Clear Cell Carcinoma",510,11.28,12.54],["Non-Small Cell Lung Cancer",994,10.49,12.05],["Esophagogastric Cancer",593,9.6,11.7],["Bladder Cancer",407,9.27,11.45],["Pleural Mesothelioma",87,9.75,11.33],["Cervical Cancer",294,9.71,11.32],["Hepatobiliary Cancer",366,9.67,11.22],["Renal Non-Clear Cell Carcinoma",348,9.41,11.03],["Thyroid Cancer",498,9.61,10.96],["Thymic Epithelial Tumor",119,8.58,10.93],["Cholangiocarcinoma",36,9.47,10.76],["Prostate Cancer",493,9.5,10.62],["Sarcoma",253,8.62,10.54],["Pancreatic Cancer",177,9.36,10.35],["Colorectal Cancer",592,9.05,9.95],["Breast Cancer",1082,7.39,9.76],["Endometrial Cancer",584,8.11,9.62],["Adrenocortical Carcinoma",78,7.66,9.59],["Non-Seminomatous Germ Cell Tumor",86,7.24,9.54],["Ovarian Epithelial Tumor",300,7.76,9.02],["Melanoma",443,4.85,7.96],["Pheochromocytoma",147,4.9,7.82],["Seminoma",63,6.28,7.74],["Miscellaneous Neuroepithelial Tumor",31,5.43,7.67],["Mature B-Cell Neoplasms",48,4.25,6.74],["Ocular Melanoma",80,4.94,6.69],["Leukemia",173,-0.1,2.67]],"row_count":30}
+
+▶ clickhouse_run_select_query
+{"query": "SELECT cancer_study_identifier\nFROM cancer_study_query_preferences\nWHERE preference_name = 'pan_cancer_tcga'\nORDER BY cancer_study_identifier"}
+
+◀ result
+{"columns":["cancer_study_identifier"],"rows":[["acc_tcga_pan_can_atlas_2018"],["blca_tcga_pan_can_atlas_2018"],["brca_tcga_pan_can_atlas_2018"],["cesc_tcga_pan_can_atlas_2018"],["chol_tcga_pan_can_atlas_2018"],["coadread_tcga_pan_can_atlas_2018"],["dlbc_tcga_pan_can_atlas_2018"],["esca_tcga_pan_can_atlas_2018"],["gbm_tcga_pan_can_atlas_2018"],["hnsc_tcga_pan_can_atlas_2018"],["kich_tcga_pan_can_atlas_2018"],["kirc_tcga_pan_can_atlas_2018"],["kirp_tcga_pan_can_atlas_2018"],["laml_tcga_pan_can_atlas_2018"],["lgg_tcga_pan_can_atlas_2018"],["lihc_tcga_pan_can_atlas_2018"],["luad_tcga_pan_can_atlas_2018"],["lusc_tcga_pan_can_atlas_2018"],["meso_tcga_pan_can_atlas_2018"],["ov_tcga_pan_can_atlas_2018"],["paad_tcga_pan_can_atlas_2018"],["pcpg_tcga_pan_can_atlas_2018"],["prad_tcga_pan_can_atlas_2018"],["sarc_tcga_pan_can_atlas_2018"],["skcm_tcga_pan_can_atlas_2018"],["stad_tcga_pan_can_atlas_2018"],["tgct_tcga_pan_can_atlas_2018"],["thca_tcga_pan_can_atlas_2018"],["thym_tcga_pan_can_atlas_2018"],["ucec_tcga_pan_can_atlas_2018"],["ucs_tcga_pan_can_atlas_2018"],["uvm_tcga_pan_can_atlas_2018"]],"row_count":32}
+
+▶ resolve_and_route
+{"studyIds": ["acc_tcga_pan_can_atlas_2018", "blca_tcga_pan_can_atlas_2018", "brca_tcga_pan_can_atlas_2018", "cesc_tcga_pan_can_atlas_2018", "chol_tcga_pan_can_atlas_2018", "coadread_tcga_pan_can_atlas_2018", "dlbc_tcga_pan_can_atlas_2018", "esca_tcga_pan_can_atlas_2018", "gbm_tcga_pan_can_atlas_2018", "hnsc_tcga_pan_can_atlas_2018", "kich_tcga_pan_can_atlas_2018", "kirc_tcga_pan_can_atlas_2018", "kirp_tcga_pan_can_atlas_2018", "laml_tcga_pan_can_atlas_2018", "lgg_tcga_pan_can_atlas_2018", "lihc_tcga_pan_can_atlas_2018", "luad_tcga_pan_can_atlas_2018", "lusc_tcga_pan_can_atlas_2018", "meso_tcga_pan_can_atlas_2018", "ov_tcga_pan_can_atlas_2018", "paad_tcga_pan_can_atlas_2018", "pcpg_tcga_pan_can_atlas_2018", "prad_tcga_pan_can_atlas_2018", "sarc_tcga_pan_can_atlas_2018", "skcm_tcga_pan_can_atlas_2018", "stad_tcga_pan_can_atlas_2018", "tgct_tcga_pan_can_atlas_2018", "thca_tcga_pan_can_atlas_2018", "thym_tcga_pan_can_atlas_2018", "ucec_tcga_pan_can_atlas_2018", "ucs_tcga_pan_can_atlas_2018", "uvm_tcga_pan_can_atlas_2018"]}
+
+◀ result
+null
+
+▶ navigate_to_results_view
+{"genes": ["EGFR"], "plotsHorzSelection": {"dataType": "clinical_attribute", "selectedDataSourceOption": "CANCER_TYPE"}, "plotsVertSelection": {"dataType": "MRNA_EXPRESSION", "logScale": "true", "selectedDataSourceOption": "rna_seq_v2_mrna", "selectedGeneOption": "EGFR"}, "studyIds": ["acc_tcga_pan_can_atlas_2018", "blca_tcga_pan_can_atlas_2018", "brca_tcga_pan_can_atlas_2018", "cesc_tcga_pan_can_atlas_2018", "chol_tcga_pan_can_atlas_2018", "coadread_tcga_pan_can_atlas_2018", "dlbc_tcga_pan_can_atlas_2018", "esca_tcga_pan_can_atlas_2018", "gbm_tcga_pan_can_atlas_2018", "hnsc_tcga_pan_can_atlas_2018", "kich_tcga_pan_can_atlas_2018", "kirc_tcga_pan_can_atlas_2018", "kirp_tcga_pan_can_atlas_2018", "laml_tcga_pan_can_atlas_2018", "lgg_tcga_pan_can_atlas_2018", "lihc_tcga_pan_can_atlas_2018", "luad_tcga_pan_can_atlas_2018", "lusc_tcga_pan_can_atlas_2018", "meso_tcga_pan_can_atlas_2018", "ov_tcga_pan_can_atlas_2018", "paad_tcga_pan_can_atlas_2018", "pcpg_tcga_pan_can_atlas_2018", "prad_tcga_pan_can_atlas_2018", "sarc_tcga_pan_can_atlas_2018", "skcm_tcga_pan_can_atlas_2018", "stad_tcga_pan_can_atlas_2018", "tgct_tcga_pan_can_atlas_2018", "thca_tcga_pan_can_atlas_2018", "thym_tcga_pan_can_atlas_2018", "ucec_tcga_pan_can_atlas_2018", "ucs_tcga_pan_can_atlas_2018", "uvm_tcga_pan_can_atlas_2018"], "tab": "plots"}
+
+◀ result
+{"success":true,"message":"Navigating to https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=EGFR&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%221956%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","url":"https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=EGFR&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%221956%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D","data":{"studyIds":["acc_tcga_pan_can_atlas_2018","blca_tcga_pan_can_atlas_2018","brca_tcga_pan_can_atlas_2018","cesc_tcga_pan_can_atlas_2018","chol_tcga_pan_can_atla … (4796 more chars)
+
+═ answer (success)
+### EGFR mRNA Expression Across Cancer Types (TCGA PanCancer Atlas)
+
+**Cohort:** 32 TCGA PanCancer Atlas studies (10,071 profiled samples across 30 cancer types; sample-level counts).  
+**Metric:** Batch-normalized RNA-Seq v2 RSEM expression, reported as $\log_2(\text{RSEM} + 1)$ median and 90th percentile (p90) to capture high-expression tails.
+
+*Methodological note:* Batch-normalized RSEM values are comparable across the 32 TCGA PanCancer Atlas studies, whereas within-study Z-scores center each cohort on its own reference and erase inter-cancer differences. Expression values from studies outside TCGA PanCancer Atlas are not directly comparable and are not pooled here. As with any multi-study summary, sample totals are summed across study-prefixed sample identifiers (these 32 PanCancer Atlas studies represent distinct disease cohorts).
+
+| Cancer Type | Samples | Median $\log_2(\text{RSEM}+1)$ | 90th Percentile $\log_2(\text{RSEM}+1)$ |
+|---|---:|---:|---:|
+| Glioblastoma | 160 | 11.93 | 15.00 |
+| Glioma | 514 | 11.24 | 13.05 |
+| Head and Neck Cancer | 515 | 11.50 | 12.98 |
+| Renal Clear Cell Carcinoma | 510 | 11.28 | 12.54 |
+| Non-Small Cell Lung Cancer | 994 | 10.49 | 12.05 |
+| Esophagogastric Cancer | 593 | 9.60 | 11.70 |
+| Bladder Cancer | 407 | 9.27 | 11.45 |
+| Pleural Mesothelioma | 87 | 9.75 | 11.33 |
+| Cervical Cancer | 294 | 9.71 | 11.32 |
+| Hepatobiliary Cancer | 366 | 9.67 | 11.22 |
+| Renal Non-Clear Cell Carcinoma | 348 | 9.41 | 11.03 |
+| Thyroid Cancer | 498 | 9.61 | 10.96 |
+| Thymic Epithelial Tumor | 119 | 8.58 | 10.93 |
+| Cholangiocarcinoma | 36 | 9.47 | 10.76 |
+| Prostate Cancer | 493 | 9.50 | 10.62 |
+| Sarcoma | 253 | 8.62 | 10.54 |
+| Pancreatic Cancer | 177 | 9.36 | 10.35 |
+| Colorectal Cancer | 592 | 9.05 | 9.95 |
+| Breast Cancer | 1,082 | 7.39 | 9.76 |
+| Endometrial Cancer | 584 | 8.11 | 9.62 |
+| Adrenocortical Carcinoma | 78 | 7.66 | 9.59 |
+| Non-Seminomatous Germ Cell Tumor | 86 | 7.24 | 9.54 |
+| Ovarian Epithelial Tumor | 300 | 7.76 | 9.02 |
+| Melanoma | 443 | 4.85 | 7.96 |
+| Pheochromocytoma | 147 | 4.90 | 7.82 |
+| Seminoma | 63 | 6.28 | 7.74 |
+| Miscellaneous Neuroepithelial Tumor | 31 | 5.43 | 7.67 |
+| Mature B-Cell Neoplasms | 48 | 4.25 | 6.74 |
+| Ocular Melanoma | 80 | 4.94 | 6.69 |
+| Leukemia | 173 | -0.10 | 2.67 |
+
+*Key patterns:* **Glioblastoma** shows the highest EGFR expression both at the median (11.93) and especially in the upper tail (p90 = 15.00), followed by **Glioma** (11.24 / 13.05), **Head and Neck Cancer** (11.50 / 12.98), **Renal Clear Cell Carcinoma** (11.28 / 12.54), and **Non-Small Cell Lung Cancer** (10.49 / 12.05). **Leukemia** (median −0.10, p90 2.67; slight negative values reflect near-zero batch-normalized RSEM), **Ocular Melanoma** (4.94 / 6.69), and **Mature B-Cell Neoplasms** (4.25 / 6.74) have the lowest expression.
+
+---
+
+### Interactive Visualization in cBioPortal
+
+- [EGFR mRNA Expression Across Cancer Types — Plots Tab](https://www.cbioportal.org/results/plots?cancer_study_list=acc_tcga_pan_can_atlas_2018%2Cblca_tcga_pan_can_atlas_2018%2Cbrca_tcga_pan_can_atlas_2018%2Ccesc_tcga_pan_can_atlas_2018%2Cchol_tcga_pan_can_atlas_2018%2Ccoadread_tcga_pan_can_atlas_2018%2Cdlbc_tcga_pan_can_atlas_2018%2Cesca_tcga_pan_can_atlas_2018%2Cgbm_tcga_pan_can_atlas_2018%2Chnsc_tcga_pan_can_atlas_2018%2Ckich_tcga_pan_can_atlas_2018%2Ckirc_tcga_pan_can_atlas_2018%2Ckirp_tcga_pan_can_atlas_2018%2Claml_tcga_pan_can_atlas_2018%2Clgg_tcga_pan_can_atlas_2018%2Clihc_tcga_pan_can_atlas_2018%2Cluad_tcga_pan_can_atlas_2018%2Clusc_tcga_pan_can_atlas_2018%2Cmeso_tcga_pan_can_atlas_2018%2Cov_tcga_pan_can_atlas_2018%2Cpaad_tcga_pan_can_atlas_2018%2Cpcpg_tcga_pan_can_atlas_2018%2Cprad_tcga_pan_can_atlas_2018%2Csarc_tcga_pan_can_atlas_2018%2Cskcm_tcga_pan_can_atlas_2018%2Cstad_tcga_pan_can_atlas_2018%2Ctgct_tcga_pan_can_atlas_2018%2Cthca_tcga_pan_can_atlas_2018%2Cthym_tcga_pan_can_atlas_2018%2Cucec_tcga_pan_can_atlas_2018%2Cucs_tcga_pan_can_atlas_2018%2Cuvm_tcga_pan_can_atlas_2018&gene_list=EGFR&case_set_id=all&plots_horz_selection=%7B%22dataType%22%3A%22clinical_attribute%22%2C%22selectedDataSourceOption%22%3A%22CANCER_TYPE%22%7D&plots_vert_selection=%7B%22selectedGeneOption%22%3A%221956%22%2C%22dataType%22%3A%22MRNA_EXPRESSION%22%2C%22selectedDataSourceOption%22%3A%22rna_seq_v2_mrna%22%2C%22logScale%22%3A%22true%22%7D)
+  - Scatter/box plots: EGFR mRNA expression (y-axis) by cancer type (x-axis).
+
+---
+
+### Suggested Follow-Ups
+- **Expression vs. copy number:** Compare EGFR mRNA expression against EGFR copy-number status (amplification, gain, diploid) in Glioblastoma or Head and Neck Cancer.
+- **Alteration frequencies:** View EGFR mutation and amplification rates across the same 32 TCGA PanCancer Atlas studies.
+- **Detailed subtypes:** Break down Non-Small Cell Lung Cancer (LUAD vs. LUSC) or Esophagogastric Cancer by detailed cancer subtype.
