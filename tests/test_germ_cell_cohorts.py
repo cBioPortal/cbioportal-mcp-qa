@@ -227,3 +227,90 @@ def test_invalid_manifest_fails_before_network(tmp_path, monkeypatch, manifest):
     monkeypatch.setattr(cohorts, "urlopen", lambda *a, **k: pytest.fail("Network access"))
     with pytest.raises(ValueError, match="Unsupported snapshot"):
         cohorts.Snapshot(tmp_path, offline=True)
+
+
+def test_clinical_discovery_in_a_study_without_germ_cell_metadata(tmp_path, monkeypatch, capsys):
+    study = {"studyId": "broad", "name": "Pan-cancer", "publicStudy": True, "allSampleCount": 7}
+    assert cohorts.discover([study]) == []
+    records = [
+        ("a", "SEM", "Mediastinum"),
+        ("a", "SEM", "mediastinum"),
+        ("a", "MGCT", "Mediastinum"),
+        ("b", "child", "Mediastinum"),
+        ("c", "GCT", "Mediastinum"),
+        ("d", "NSGCT", "Medistinum"),
+        ("e", "SEM", None),
+    ]
+    samples = [
+        {"sampleId": f"sample-{i}", "patientId": p, "studyId": "broad"} for i, (p, _, _) in enumerate(records)
+    ]
+    attrs = ["ONCOTREE_CODE", "PRIMARY_SITE"]
+
+    def rows(self, endpoint, **params):
+        if endpoint == "/studies":
+            return [study]
+        if endpoint == "/cancer-types":
+            return [
+                {"cancerTypeId": "sem"},
+                {"cancerTypeId": "nsgct"},
+                {"cancerTypeId": "mgct", "parent": "nsgct"},
+                {"cancerTypeId": "child", "parent": "mgct"},
+                {"cancerTypeId": "gct", "parent": "selt"},
+            ]
+        if endpoint.endswith("/clinical-attributes"):
+            return [{"clinicalAttributeId": name, "patientAttribute": False} for name in attrs]
+        if endpoint.endswith("/samples"):
+            return samples
+        assert endpoint == "/studies/broad/clinical-data"
+        attr = params["attributeId"]
+        return [
+            s | {"clinicalAttributeId": attr, "value": v}
+            for s, record in zip(samples, records, strict=True)
+            if (v := record[1 + attrs.index(attr)]) is not None
+        ]
+
+    monkeypatch.setattr(cohorts.Snapshot, "rows", rows)
+    (tmp_path / "manifest.json").write_text(json.dumps({"version": 1, "api": cohorts.API, "responses": {}}))
+    monkeypatch.setattr(
+        "sys.argv", ["tool", "--snapshot-dir", str(tmp_path), "discover", "--clinical-study", "broad"]
+    )
+    cohorts.main()
+    output = capsys.readouterr().out
+    assert "sample-0" not in output
+    (result,) = json.loads(output)["studies"]
+    assert result["mediastinal_candidates"] == {
+        "distinct_patients": 2,
+        "patients_in_both": 1,
+        "patients_with_sem_specimens": 1,
+        "patients_with_nsgct_family_specimens": 2,
+        "samples": 4,
+        "samples_by_code": {"SEM": 2, "MGCT": 1, "CHILD": 1},
+    }
+    assert result["other_primary_sites_in_families"] == {"Medistinum": 1, "(unknown)": 1}
+    study["publicStudy"] = False
+    with pytest.raises(SystemExit):
+        cohorts.main()
+    assert not capsys.readouterr().out
+
+
+def test_missing_sample_field_is_not_a_zero_count(tmp_path, monkeypatch):
+    snapshot = cohorts.Snapshot(tmp_path)
+    monkeypatch.setattr(
+        snapshot,
+        "rows",
+        lambda path: [
+            {"clinicalAttributeId": "ONCOTREE_CODE", "patientAttribute": False},
+            {"clinicalAttributeId": "PRIMARY_SITE", "patientAttribute": True},
+        ],
+    )
+    result = cohorts.screen_study(snapshot, {"studyId": "mixed"}, {"SEM": "SEM"})
+    assert result["mediastinal_candidates"] is None
+    assert result["missing_sample_fields"] == ["PRIMARY_SITE"]
+
+
+def test_discovery_requires_valid_hierarchy():
+    roots = [{"cancerTypeId": "sem"}, {"cancerTypeId": "nsgct"}]
+    with pytest.raises(ValueError, match="Missing"):
+        cohorts.specimen_families(roots[:1])
+    with pytest.raises(ValueError, match="Cycle"):
+        cohorts.specimen_families(roots + [{"cancerTypeId": "x", "parent": "x"}])

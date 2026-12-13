@@ -110,3 +110,28 @@ Even a valid identity mapping does not establish compatible histology,
 selection, treatment timing, assay coverage or outcome definitions. The union
 is a count of people in whole selected studies, not a validated pooled analysis
 or a count of primary mediastinal seminomas.
+
+### Screen selected studies for mediastinal germ-cell specimens
+
+A broad study can include relevant specimens even when its title and description
+never mention germ-cell tumors. Supply one or more public study IDs to screen
+sample fields instead of searching metadata. No model credentials are needed.
+
+```sh
+python input/germ-cell/compare_cohorts.py --snapshot-dir /tmp/primary-site discover \
+  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016
+python input/germ-cell/compare_cohorts.py --snapshot-dir /tmp/primary-site --offline discover \
+  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016
+```
+
+The screen follows SEM and NSGCT descendants in the captured cBioPortal cancer
+type hierarchy. GCT means granular cell tumor. It requires PRIMARY_SITE equal
+to Mediastinum after trimming and ignoring case, regardless of biopsy location.
+Other site spellings remain separate for review. Missing required fields give
+a null result. Missing codes are counted across the study.
+
+The December 12, 2026 MSK-IMPACT 50K snapshot yielded 71 specimens from
+67 patients. Eleven patients had SEM specimens and 56 had specimens in the
+NSGCT family. None had both in this selection. Patients with both count once
+in the total and in each relevant group. These labels cannot establish pure
+seminoma. Do not add patients across studies without checking overlap.

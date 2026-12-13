@@ -108,11 +108,12 @@ class Snapshot:
         self.path.write_text(json.dumps(self.manifest, indent=2, sort_keys=True) + "\n")
         return value, total
 
-    def rows(self, endpoint: str, **params) -> list[dict]:
+    def rows(self, endpoint: str, *, page_size=None, projection="DETAILED", **params) -> list[dict]:
+        page_size = page_size or PAGE_SIZE
         result, seen, total = [], set(), None
         for page in range(1000):
             rows, reported_total = self.get(
-                endpoint, params | {"pageSize": PAGE_SIZE, "pageNumber": page, "projection": "DETAILED"}
+                endpoint, params | {"pageSize": page_size, "pageNumber": page, "projection": projection}
             )
             if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
                 raise ValueError("Expected a paginated array from public API")
@@ -125,7 +126,7 @@ class Snapshot:
                 raise ValueError("API repeated a page; refusing a potentially truncated cohort")
             seen.add(fingerprint)
             result.extend(rows)
-            if len(rows) < PAGE_SIZE or (total is not None and len(result) >= total):
+            if len(rows) < page_size or (total is not None and len(result) >= total):
                 if total is not None and len(result) != total:
                     raise ValueError("API response count differs from reported total")
                 return result
@@ -285,7 +286,7 @@ def crosswalk_counts(path: Path, populations: dict[str, set[str]]) -> dict:
     }
 
 
-def compare(snapshot: Snapshot, study_ids: list[str], crosswalk: Path | None = None) -> dict:
+def selected_studies(snapshot: Snapshot, study_ids: list[str]) -> list[dict]:
     if (
         not study_ids
         or len(set(study_ids)) != len(study_ids)
@@ -293,13 +294,97 @@ def compare(snapshot: Snapshot, study_ids: list[str], crosswalk: Path | None = N
     ):
         raise ValueError("Provide distinct explicit study IDs")
     metadata = index(snapshot.rows("/studies"), "studyId")
+    if any(metadata.get(study, {}).get("publicStudy") is not True for study in study_ids):
+        raise ValueError("Study is missing or not explicitly public")
+    return [metadata[study] for study in sorted(study_ids)]
+
+
+def specimen_families(types: list[dict]) -> dict[str, str]:
+    """Resolve descendants from the captured portal hierarchy. GCT is granular cell tumor."""
+    parents = {k.upper(): (v.get("parent") or "").upper() for k, v in index(types, "cancerTypeId").items()}
+    families = {"SEM": "SEM", "NSGCT": "NSGCT"}
+    if not families.keys() <= parents.keys():
+        raise ValueError("Missing SEM or NSGCT in the cancer type hierarchy")
+    for code in parents:
+        current, seen = code, set()
+        while current in parents and current not in families:
+            if current in seen:
+                raise ValueError("Cycle in cancer type hierarchy")
+            seen.add(current)
+            current = parents[current]
+        if current in families:
+            families[code] = families[current]
+    return families
+
+
+def screen_study(snapshot: Snapshot, metadata: dict, families: dict[str, str]) -> dict:
+    study = metadata["studyId"]
+    prefix = "/studies/" + study
+    attributes = snapshot.rows(prefix + "/clinical-attributes")
+    available = {r["clinicalAttributeId"] for r in attributes if not r["patientAttribute"]}
+    missing = sorted({"ONCOTREE_CODE", "PRIMARY_SITE"} - available)
+    result = {"study_id": study, "missing_sample_fields": missing, "mediastinal_candidates": None}
+    if missing:
+        return result
+
+    # Request only the two clinical fields needed for this screen, even on large pan-cancer studies.
+    page = {"projection": "SUMMARY", "page_size": 20000}
+    samples = index(snapshot.rows(prefix + "/samples", **page), "sampleId")
+    if len(samples) != metadata["allSampleCount"]:
+        raise ValueError("Sample count differs from study metadata")
+    if any(r.get("studyId") != study or not r.get("patientId") for r in samples.values()):
+        raise ValueError("Invalid study or patient for sample")
+    fields = {}
+    for attr in ("ONCOTREE_CODE", "PRIMARY_SITE"):
+        rows = snapshot.rows(prefix + "/clinical-data", clinicalDataType="SAMPLE", attributeId=attr, **page)
+        if any(
+            r.get("studyId") != study
+            or r.get("clinicalAttributeId") != attr
+            or r.get("patientId") != samples.get(r.get("sampleId"), {}).get("patientId")
+            for r in rows
+        ):
+            raise ValueError("Clinical row does not match the requested study, field or patient")
+        fields[attr] = clinical_values(rows, "sampleId", samples)
+
+    patients = {"SEM": set(), "NSGCT": set()}
+    codes, other_sites = Counter(), Counter()
+    unknown_codes = 0
+    for sid, sample in samples.items():
+        code = fields["ONCOTREE_CODE"].get((sid, "ONCOTREE_CODE"), "").upper()
+        if code.lower() in MISSING:
+            unknown_codes += 1
+        if code not in families:
+            continue
+        site = fields["PRIMARY_SITE"].get((sid, "PRIMARY_SITE"), "")
+        if site.casefold() != "mediastinum":
+            other_sites["(unknown)" if site.lower() in MISSING else site] += 1
+            continue
+        codes[code] += 1
+        patients[families[code]].add(sample["patientId"])
+    sem, nonsem = patients["SEM"], patients["NSGCT"]
+    result.update(
+        study_samples=len(samples),
+        samples_missing_code=unknown_codes,
+        other_primary_sites_in_families=dict(other_sites),
+        mediastinal_candidates={
+            "samples": sum(codes.values()),
+            "samples_by_code": dict(codes),
+            "distinct_patients": len(sem | nonsem),
+            "patients_with_sem_specimens": len(sem),
+            "patients_with_nsgct_family_specimens": len(nonsem),
+            "patients_in_both": len(sem & nonsem),
+        },
+    )
+    return result
+
+
+def compare(snapshot: Snapshot, study_ids: list[str], crosswalk: Path | None = None) -> dict:
     summaries, populations, sample_ids = [], {}, {}
-    for study in sorted(study_ids):
-        if study not in metadata or metadata[study].get("publicStudy") is not True:
-            raise ValueError("Study is missing or not explicitly public")
+    for metadata in selected_studies(snapshot, study_ids):
+        study = metadata["studyId"]
         prefix = "/studies/" + study
         summary, patients, samples = summarize(
-            metadata[study],
+            metadata,
             snapshot.rows(prefix + "/patients"),
             snapshot.rows(prefix + "/samples"),
             snapshot.rows(prefix + "/clinical-attributes"),
@@ -342,14 +427,31 @@ def main() -> None:
         "--offline", action="store_true", help="Read verified snapshot files; never request data"
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("discover", help="Find metadata candidates; broad pan-cancer studies may be missed")
+    discovery = commands.add_parser("discover", help="Find metadata candidates or screen selected studies")
+    discovery.add_argument(
+        "--clinical-study",
+        action="append",
+        help="Screen primary site and specimen codes in this public study (repeatable)",
+    )
     sub = commands.add_parser("compare", help="Describe explicit studies; never infer a mediastinal subtype")
     sub.add_argument("--study", action="append", required=True)
     sub.add_argument("--crosswalk", type=Path, help="Complete reviewed identity mapping; see README")
     args = parser.parse_args()
     try:
         snapshot = Snapshot(args.snapshot_dir, args.offline)
-        if args.command == "discover":
+        if args.command == "discover" and args.clinical_study:
+            studies = selected_studies(snapshot, args.clinical_study)
+            families = specimen_families(snapshot.rows("/cancer-types"))
+            result = {
+                "studies": [screen_study(snapshot, study, families) for study in studies],
+                "specimen_families": families,
+                "primary_site": "Mediastinum",
+                "limitation": "Specimen labels do not establish overall patient histology. Do not pool study counts.",
+                "snapshot_manifest_sha256": digest(snapshot.path.read_bytes()),
+                "tool_sha256": digest(Path(__file__).read_bytes()),
+                "report_schema_version": 1,
+            }
+        elif args.command == "discover":
             result = {
                 "candidates": discover(snapshot.rows("/studies")),
                 "snapshot_manifest_sha256": digest(snapshot.path.read_bytes()),
