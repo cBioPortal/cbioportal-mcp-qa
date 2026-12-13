@@ -471,10 +471,10 @@ QUESTION_SETS = {
     "input/questions-germ-cell.yaml": {
         "title": "Germ-cell questions",
         "short": "Primary mediastinal seminoma retrieval, site and histology distinctions, and dataset limits.",
-        "purpose": "A focused set using the public MSK 2016 germ-cell cohort. Checks that the agent keeps "
+        "purpose": "A focused set using MSK 2016 and MSK-IMPACT 50K. Checks that the agent keeps "
         "seminoma separate from nonseminoma, primary site separate from sampled metastasis, and overall "
-        "patient histology separate from specimen classification. References are pinned clinical files; "
-        "scores are not comparable with the main benchmark.",
+        "patient histology separate from specimen classification. It checks overlap and arm calls. "
+        "Scores are not comparable with the main benchmark.",
     },
     "input/questions-subset.yaml": {
         "title": "Subset questions",

@@ -13,6 +13,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -317,7 +318,123 @@ def specimen_families(types: list[dict]) -> dict[str, str]:
     return families
 
 
-def screen_study(snapshot: Snapshot, metadata: dict, families: dict[str, str]) -> dict:
+class Specimen(NamedTuple):
+    patient: str
+    site: str
+    code: str
+    family: str | None
+
+    @property
+    def selected(self) -> bool:
+        return self.site.casefold() == "mediastinum" and self.family is not None
+
+
+def overlap(left: dict[str, Specimen], right: dict[str, Specimen]) -> dict:
+    """Compare candidates against the full counterpart, including excluded sites."""
+    a = {s.patient for s in left.values() if s.selected}
+    b = {s.patient for s in right.values() if s.selected}
+    codes = Counter()
+    counts = dict.fromkeys(
+        (
+            "different_patient_ids",
+            "selected_left_only",
+            "selected_right_only",
+            "matching_sample_and_patient_ids",
+            "selected_in_both",
+            "different_primary_site",
+            "missing_primary_site",
+            "different_specimen_family",
+            "different_code_same_family",
+            "missing_code",
+            "outside_family",
+        ),
+        0,
+    )
+    for sid in left.keys() & right.keys():
+        x, y = left[sid], right[sid]
+        if not (x.selected or y.selected):
+            continue
+        if x.patient != y.patient:
+            counts["different_patient_ids"] += 1
+            continue
+        counts["matching_sample_and_patient_ids"] += 1
+        if x.selected and y.selected:
+            counts["selected_in_both"] += 1
+        else:
+            counts["selected_left_only" if x.selected else "selected_right_only"] += 1
+        codes[(x.code, y.code)] += 1
+        if {x.site.casefold(), y.site.casefold()} & MISSING:
+            counts["missing_primary_site"] += 1
+        elif x.site.casefold() != y.site.casefold():
+            counts["different_primary_site"] += 1
+        if {x.code.lower(), y.code.lower()} & MISSING:
+            counts["missing_code"] += 1
+        elif not x.family or not y.family:
+            counts["outside_family"] += 1
+        elif x.family != y.family:
+            counts["different_specimen_family"] += 1
+        elif x.code != y.code:
+            counts["different_code_same_family"] += 1
+    return {
+        "shared_selected_patient_ids": len(a & b),
+        **counts,
+        "code_pairs": [{"left": x, "right": y, "samples": n} for (x, y), n in sorted(codes.items())],
+    }
+
+
+def arm_counts(snapshot: Snapshot, study: str, specimens: dict[str, Specimen], arm: str) -> dict:
+    feature = arm + "_status"
+    profiles = []
+    for p in snapshot.rows(f"/studies/{study}/molecular-profiles"):
+        if (
+            p.get("genericAssayType") != "ARMLEVEL_CNA"
+            or p.get("datatype") != "CATEGORICAL"
+            or p.get("patientLevel") is not False
+        ):
+            continue
+        profile = p["molecularProfileId"]
+        if p["studyId"] != study or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile):
+            raise ValueError("Invalid arm profile or study")
+        features, _ = snapshot.get(f"/generic-assay-meta/{profile}", {"projection": "DETAILED"})
+        if feature in index(features, "stableId"):
+            profiles.append(profile)
+    if not profiles:
+        return {"feature": feature, "by_family": None}
+    if len(profiles) != 1:
+        raise ValueError("Ambiguous arm profiles")
+    profile = profiles[0]
+    rows, total = snapshot.get(
+        f"/generic-assay-data/{profile}/generic-assay/{feature}", {"sampleListId": study + "_all"}
+    )
+    if not isinstance(rows, list) or (total is not None and total != len(rows)):
+        raise ValueError("Incomplete arm data")
+    calls = index(rows, "sampleId")
+    states = ("Gain", "Loss", "Unchanged")
+    for sid, r in calls.items():
+        if (
+            r.get("studyId") != study
+            or r.get("molecularProfileId") != profile
+            or r.get("genericAssayStableId") != feature
+            or sid not in specimens
+            or r.get("patientId") != specimens[sid].patient
+            or r.get("value") not in states
+        ):
+            raise ValueError("Unexpected arm call or mismatched sample")
+    counts = {family: dict.fromkeys((*states, "missing"), 0) for family in ("SEM", "NSGCT")}
+    for sid, specimen in specimens.items():
+        if specimen.selected:
+            counts[specimen.family][calls.get(sid, {}).get("value", "missing")] += 1
+    return {"profile": profile, "feature": feature, "by_family": counts}
+
+
+def screen_study(
+    snapshot: Snapshot,
+    metadata: dict,
+    families: dict[str, str],
+    *,
+    records: dict | None = None,
+    arm: str | None = None,
+) -> dict:
     study = metadata["studyId"]
     prefix = "/studies/" + study
     attributes = snapshot.rows(prefix + "/clinical-attributes")
@@ -349,18 +466,24 @@ def screen_study(snapshot: Snapshot, metadata: dict, families: dict[str, str]) -
     patients = {"SEM": set(), "NSGCT": set()}
     codes, other_sites = Counter(), Counter()
     unknown_codes = 0
+    specimens = {}
     for sid, sample in samples.items():
         code = fields["ONCOTREE_CODE"].get((sid, "ONCOTREE_CODE"), "").upper()
         if code.lower() in MISSING:
             unknown_codes += 1
+        site = fields["PRIMARY_SITE"].get((sid, "PRIMARY_SITE"), "")
+        specimens[sid] = Specimen(sample["patientId"], site, code, families.get(code))
         if code not in families:
             continue
-        site = fields["PRIMARY_SITE"].get((sid, "PRIMARY_SITE"), "")
         if site.casefold() != "mediastinum":
             other_sites["(unknown)" if site.lower() in MISSING else site] += 1
             continue
         codes[code] += 1
         patients[families[code]].add(sample["patientId"])
+    if records is not None:
+        records[study] = specimens
+    if arm:
+        result["chromosome_arm"] = arm_counts(snapshot, study, specimens, arm)
     sem, nonsem = patients["SEM"], patients["NSGCT"]
     result.update(
         study_samples=len(samples),
@@ -433,20 +556,35 @@ def main() -> None:
         action="append",
         help="Screen primary site and specimen codes in this public study (repeatable)",
     )
+    discovery.add_argument("--arm", help="Include sample-level chromosome arm status, e.g. 12p")
     sub = commands.add_parser("compare", help="Describe explicit studies; never infer a mediastinal subtype")
     sub.add_argument("--study", action="append", required=True)
     sub.add_argument("--crosswalk", type=Path, help="Complete reviewed identity mapping; see README")
     args = parser.parse_args()
+    if args.command == "discover" and args.arm is not None:
+        if not args.clinical_study or not re.fullmatch(r"(?:[1-9]|1[0-9]|2[0-2]|X|Y)[pq]", args.arm):
+            parser.error("--arm requires --clinical-study and a valid arm such as 12p")
     try:
         snapshot = Snapshot(args.snapshot_dir, args.offline)
         if args.command == "discover" and args.clinical_study:
             studies = selected_studies(snapshot, args.clinical_study)
             families = specimen_families(snapshot.rows("/cancer-types"))
+            records = {}
+            summaries = [
+                screen_study(snapshot, study, families, records=records, arm=args.arm) for study in studies
+            ]
             result = {
-                "studies": [screen_study(snapshot, study, families) for study in studies],
+                "studies": summaries,
+                "overlap_review": [
+                    {
+                        "studies": [a, b],
+                        "counts": overlap(records[a], records[b]) if a in records and b in records else None,
+                    }
+                    for a, b in combinations(sorted(args.clinical_study), 2)
+                ],
                 "specimen_families": families,
                 "primary_site": "Mediastinum",
-                "limitation": "Specimen labels do not establish overall patient histology. Do not pool study counts.",
+                "limitation": "Matching IDs require review. Do not pool counts or infer patient histology from specimens or i(12p) from arm gain.",
                 "snapshot_manifest_sha256": digest(snapshot.path.read_bytes()),
                 "tool_sha256": digest(Path(__file__).read_bytes()),
                 "report_schema_version": 1,

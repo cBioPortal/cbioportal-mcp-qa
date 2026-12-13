@@ -1,12 +1,12 @@
 # Germ-cell reference questions
 
-`input/questions-germ-cell.yaml` is a separately runnable seven-question set. It checks primary mediastinal seminoma retrieval, primary versus metastatic site, patient versus specimen histology, the limits of a four-patient subgroup, treatment timing, and its relationship to recorded resistance. It does not change the main benchmark.
+`input/questions-germ-cell.yaml` is a separately runnable nine-question set. It checks primary mediastinal seminoma retrieval, primary versus metastatic site, patient versus specimen histology, the limits of a four-patient subgroup, treatment timing, and its relationship to recorded resistance. Two additional questions check study overlap and chromosome arm counts. The main benchmark is unchanged.
 
 ```sh
-uv run cbioportal-mcp-qa run --questions-file input/questions-germ-cell.yaml --questions 3001-3007
+uv run cbioportal-mcp-qa run --questions-file input/questions-germ-cell.yaml --questions 3001-3009
 ```
 
-That command calls the configured agent and consumes its account's credits. The question references were checked against public clinical files on **2026-12-05**; no deployed-agent results are included or claimed here. Check the live deployment's data before publishing benchmark scores against these fixed references.
+That command calls the configured agent and consumes its account's credits. The first seven question references were checked against public clinical files on **2026-12-05**; no deployed-agent results are included or claimed here. Check the live deployment's data before publishing benchmark scores against these fixed references.
 
 ## Recompute the reference without model credentials
 
@@ -119,9 +119,9 @@ sample fields instead of searching metadata. No model credentials are needed.
 
 ```sh
 python input/germ-cell/compare_cohorts.py --snapshot-dir /tmp/primary-site discover \
-  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016
+  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --arm 12p
 python input/germ-cell/compare_cohorts.py --snapshot-dir /tmp/primary-site --offline discover \
-  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016
+  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --arm 12p
 ```
 
 The screen follows SEM and NSGCT descendants in the captured cBioPortal cancer
@@ -135,3 +135,26 @@ The December 12, 2026 MSK-IMPACT 50K snapshot yielded 71 specimens from
 NSGCT family. None had both in this selection. Patients with both count once
 in the total and in each relevant group. These labels cannot establish pure
 seminoma. Do not add patients across studies without checking overlap.
+
+### Verify questions 3008 and 3009
+
+Use the two commands above with a fresh snapshot directory. The reference
+uses the December 12, 2026 public API capture. Check for data changes before
+scoring another release. The snapshot contains identifiers, so keep it local.
+
+For each pair in `overlap_review`, left and right follow the listed study order.
+The screen checks a selected sample against the entire other study. It reports
+sample ID collisions with different patient IDs separately. Other comparisons
+require both strings to match. The selected patient ID intersection also counts
+patients with different samples. Missing study fields yield null counts.
+
+In the two-study example, 21 matching pairs passed at least one screen. Of
+these, 13 passed both, six passed only in 2016 (BMGCT and BYST in 50K), and
+two passed only in 50K (Testis in 2016). One of those two also changed
+specimen family. Flags can overlap. These differences need curator review.
+
+Optional `--arm 12p` looks up the sample-level categorical ARMLEVEL_CNA
+profile and its `12p_status` feature. It counts each selected specimen once.
+Missing rows stay separate from Unchanged. A missing profile or feature
+returns null counts. Multiple matching profiles, duplicate sample calls and
+unexpected values stop the report. A gain cannot establish i(12p) on its own.

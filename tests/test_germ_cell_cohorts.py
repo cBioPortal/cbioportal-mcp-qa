@@ -314,3 +314,85 @@ def test_discovery_requires_valid_hierarchy():
         cohorts.specimen_families(roots[:1])
     with pytest.raises(ValueError, match="Cycle"):
         cohorts.specimen_families(roots + [{"cancerTypeId": "x", "parent": "x"}])
+
+
+def test_overlap_includes_excluded_counterparts_without_pooling():
+    sem = cohorts.Specimen("private", "Mediastinum", "SEM", "SEM")
+    nonsem = cohorts.Specimen("other", "mediastinum", "MGCT", "NSGCT")
+    left = {"a": sem, "b": nonsem, "c": sem, "d": sem, "e": sem, "f": nonsem, "g": sem}
+    right = {
+        "a": sem._replace(site="Testis", code="NSGCT", family="NSGCT"),
+        "b": nonsem._replace(site="Mediastinum", code="NSGCT"),
+        "c": nonsem,
+        "d": sem._replace(site="NA", code="", family=None),
+        "e": sem._replace(code="OTHER", family=None),
+        "z": sem,
+    }
+    result = cohorts.overlap(left, right)
+    assert result["shared_selected_patient_ids"] == 2
+    assert result["matching_sample_and_patient_ids"] == 4
+    assert result["selected_in_both"] == 1
+    assert result["selected_left_only"] == cohorts.overlap(right, left)["selected_right_only"] == 3
+    assert result["different_patient_ids"] == 1
+    assert result["different_primary_site"] == result["different_specimen_family"] == 1
+    assert result["different_code_same_family"] == result["outside_family"] == 1
+    assert result["missing_code"] == result["missing_primary_site"] == 1
+    assert sum(row["samples"] for row in result["code_pairs"]) == 4
+    assert "private" not in json.dumps(result)
+
+
+def test_arm_results_preserve_unmeasured_samples_and_validate_joins(monkeypatch, tmp_path):
+    snapshot = cohorts.Snapshot(tmp_path, offline=True)
+    sem = cohorts.Specimen("p", "Mediastinum", "SEM", "SEM")
+    specimens = {"a": sem, "b": sem, "c": sem._replace(site="Testis")}
+    profile = {
+        "studyId": "study",
+        "genericAssayType": "ARMLEVEL_CNA",
+        "datatype": "CATEGORICAL",
+        "patientLevel": False,
+        "molecularProfileId": "arm",
+    }
+    profiles = [profile | {"patientLevel": True}]
+    monkeypatch.setattr(snapshot, "rows", lambda path: profiles)
+    call = {
+        "studyId": "study",
+        "patientId": "p",
+        "sampleId": "a",
+        "molecularProfileId": "arm",
+        "genericAssayStableId": "12p_status",
+        "value": "Unchanged",
+    }
+    rows = [call, call | {"sampleId": "c"}]
+    features = [{"stableId": "12q_status"}]
+
+    def get(path, params):
+        if path == "/generic-assay-meta/arm":
+            return features, None
+        assert path == "/generic-assay-data/arm/generic-assay/12p_status"
+        assert params == {"sampleListId": "study_all"}
+        return rows, len(rows)
+
+    monkeypatch.setattr(snapshot, "get", get)
+
+    def counts():
+        return cohorts.arm_counts(snapshot, "study", specimens, "12p")["by_family"]
+
+    assert counts() is None
+    profiles.append(profile)
+    assert counts() is None
+    features.append({"stableId": "12p_status"})
+    assert counts()["SEM"] == {"Gain": 0, "Loss": 0, "Unchanged": 1, "missing": 1}
+    for change in (
+        {"studyId": "x"},
+        {"patientId": "x"},
+        {"value": "unknown"},
+        {"genericAssayStableId": "12q_status"},
+        {"sampleId": "c"},
+        {"molecularProfileId": "x"},
+    ):
+        rows[0] = call | change
+        with pytest.raises(ValueError):
+            counts()
+    profiles.append(profile)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        counts()
