@@ -481,6 +481,12 @@ QUESTION_SETS = {
         "Covers subset frequencies, pooled studies, subset comparisons, co-occurrence, top genes, patient vs "
         "sample level, clinical counts in mutation-defined groups and multi-turn narrowing.",
     },
+    "input/questions-tcga-histology.yaml": {
+        "title": "TCGA histology across releases",
+        "short": "Shared testicular germ-cell samples and conflicting tumor codes.",
+        "purpose": "Check sample overlap and compare specimen labels with recorded patient diagnoses "
+        "before treating TCGA releases as independent cohorts.",
+    },
 }
 SOURCE_URL = "https://github.com/cBioPortal/cbioportal-mcp-qa/blob/main/"
 
