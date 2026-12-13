@@ -329,6 +329,40 @@ class Specimen(NamedTuple):
         return self.site.casefold() == "mediastinum" and self.family is not None
 
 
+def review_candidates(specimens: dict[str, Specimen], cancer_types: dict) -> dict:
+    """Compare the broad study label with the strict screen without assigning a subtype."""
+    broad = {
+        sid: s
+        for sid, s in specimens.items()
+        if s.site.casefold() == "mediastinum"
+        and cancer_types.get((sid, "CANCER_TYPE"), "").casefold() == "germ cell tumor"
+    }
+    strict = {s.patient for s in specimens.values() if s.selected}
+    extra = [s for s in broad.values() if not s.selected]
+    patients = {s.patient for s in extra}
+    return {
+        "broad_samples": len(broad),
+        "broad_distinct_patients": len({s.patient for s in broad.values()}),
+        "strict_samples_outside_broad": sum(s.selected and sid not in broad for sid, s in specimens.items()),
+        "review_samples": len(extra),
+        "review_by_code": dict(Counter("(unknown)" if s.code.lower() in MISSING else s.code for s in extra)),
+        "review_distinct_patients": len(patients),
+        "review_patients_also_in_strict": len(patients & strict),
+        "additional_patient_ids": len(patients - strict),
+    }
+
+
+def without_site_conflicts(specimens: dict[str, Specimen], conflicts: set[str]) -> dict:
+    """Sensitivity check only. A different site does not determine which source is correct."""
+    kept = [s for sid, s in specimens.items() if s.selected and sid not in conflicts]
+    return {
+        "samples": len(kept),
+        "distinct_patients": len({s.patient for s in kept}),
+        "sem_samples": sum(s.family == "SEM" for s in kept),
+        "nsgct_family_samples": sum(s.family == "NSGCT" for s in kept),
+    }
+
+
 def overlap(left: dict[str, Specimen], right: dict[str, Specimen]) -> dict:
     """Compare candidates against the full counterpart, including excluded sites."""
     a = {s.patient for s in left.values() if s.selected}
@@ -350,6 +384,7 @@ def overlap(left: dict[str, Specimen], right: dict[str, Specimen]) -> dict:
         ),
         0,
     )
+    site_conflicts = set()
     for sid in left.keys() & right.keys():
         x, y = left[sid], right[sid]
         if not (x.selected or y.selected):
@@ -367,6 +402,7 @@ def overlap(left: dict[str, Specimen], right: dict[str, Specimen]) -> dict:
             counts["missing_primary_site"] += 1
         elif x.site.casefold() != y.site.casefold():
             counts["different_primary_site"] += 1
+            site_conflicts.add(sid)
         if {x.code.lower(), y.code.lower()} & MISSING:
             counts["missing_code"] += 1
         elif not x.family or not y.family:
@@ -377,6 +413,10 @@ def overlap(left: dict[str, Specimen], right: dict[str, Specimen]) -> dict:
             counts["different_code_same_family"] += 1
     return {
         "shared_selected_patient_ids": len(a & b),
+        "sensitivity_without_site_conflicts": {
+            "left": without_site_conflicts(left, site_conflicts),
+            "right": without_site_conflicts(right, site_conflicts),
+        },
         **counts,
         "code_pairs": [{"left": x, "right": y, "samples": n} for (x, y), n in sorted(codes.items())],
     }
@@ -434,6 +474,7 @@ def screen_study(
     *,
     records: dict | None = None,
     arm: str | None = None,
+    review: bool = False,
 ) -> dict:
     study = metadata["studyId"]
     prefix = "/studies/" + study
@@ -441,10 +482,13 @@ def screen_study(
     available = {r["clinicalAttributeId"] for r in attributes if not r["patientAttribute"]}
     missing = sorted({"ONCOTREE_CODE", "PRIMARY_SITE"} - available)
     result = {"study_id": study, "missing_sample_fields": missing, "mediastinal_candidates": None}
+    if review:
+        result["candidate_review"] = None
+        result["missing_review_fields"] = sorted(set(missing) | ({"CANCER_TYPE"} - available))
     if missing:
         return result
 
-    # Request only the two clinical fields needed for this screen, even on large pan-cancer studies.
+    # Keep the default screen replayable from existing two-field snapshots.
     page = {"projection": "SUMMARY", "page_size": 20000}
     samples = index(snapshot.rows(prefix + "/samples", **page), "sampleId")
     if len(samples) != metadata["allSampleCount"]:
@@ -452,7 +496,10 @@ def screen_study(
     if any(r.get("studyId") != study or not r.get("patientId") for r in samples.values()):
         raise ValueError("Invalid study or patient for sample")
     fields = {}
-    for attr in ("ONCOTREE_CODE", "PRIMARY_SITE"):
+    requested = ["ONCOTREE_CODE", "PRIMARY_SITE"]
+    if review and "CANCER_TYPE" in available:
+        requested.append("CANCER_TYPE")
+    for attr in requested:
         rows = snapshot.rows(prefix + "/clinical-data", clinicalDataType="SAMPLE", attributeId=attr, **page)
         if any(
             r.get("studyId") != study
@@ -480,6 +527,12 @@ def screen_study(
             continue
         codes[code] += 1
         patients[families[code]].add(sample["patientId"])
+    if "CANCER_TYPE" in fields:
+        labels = fields["CANCER_TYPE"]
+        if any(label.lower() not in MISSING for label in labels.values()):
+            result["candidate_review"] = review_candidates(specimens, labels)
+        else:
+            result["missing_review_fields"] = ["CANCER_TYPE"]
     if records is not None:
         records[study] = specimens
     if arm:
@@ -556,11 +609,18 @@ def main() -> None:
         action="append",
         help="Screen primary site and specimen codes in this public study (repeatable)",
     )
+    discovery.add_argument(
+        "--review",
+        action="store_true",
+        help="Report mediastinal germ-cell specimens outside the SEM and NSGCT families separately",
+    )
     discovery.add_argument("--arm", help="Include sample-level chromosome arm status, e.g. 12p")
     sub = commands.add_parser("compare", help="Describe explicit studies; never infer a mediastinal subtype")
     sub.add_argument("--study", action="append", required=True)
     sub.add_argument("--crosswalk", type=Path, help="Complete reviewed identity mapping; see README")
     args = parser.parse_args()
+    if args.command == "discover" and args.review and not args.clinical_study:
+        parser.error("--review requires --clinical-study")
     if args.command == "discover" and args.arm is not None:
         if not args.clinical_study or not re.fullmatch(r"(?:[1-9]|1[0-9]|2[0-2]|X|Y)[pq]", args.arm):
             parser.error("--arm requires --clinical-study and a valid arm such as 12p")
@@ -571,7 +631,8 @@ def main() -> None:
             families = specimen_families(snapshot.rows("/cancer-types"))
             records = {}
             summaries = [
-                screen_study(snapshot, study, families, records=records, arm=args.arm) for study in studies
+                screen_study(snapshot, study, families, records=records, arm=args.arm, review=args.review)
+                for study in studies
             ]
             result = {
                 "studies": summaries,

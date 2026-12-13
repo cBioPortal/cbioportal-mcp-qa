@@ -15,7 +15,7 @@ spec.loader.exec_module(reference)
 
 def test_questions_load_with_distinct_ids_and_report_metadata():
     questions = load_questions(QUESTIONS)
-    assert [q.id for q in questions] == list(range(3001, 3010))
+    assert [q.id for q in questions] == list(range(3001, 3011))
     other_ids = {
         q.id
         for path in Path("input").glob("questions*.yaml")
@@ -23,10 +23,10 @@ def test_questions_load_with_distinct_ids_and_report_metadata():
         for q in load_questions(path)
     }
     assert not other_ids & {q.id for q in questions}
-    assert [q.study for q in questions] == ["gct_msk_2016"] * 7 + ["msk_impact_50k_2026"] * 2
+    assert [q.study for q in questions] == ["gct_msk_2016"] * 7 + ["msk_impact_50k_2026"] * 3
     assert all(q.has_reference and q.checked for q in questions)
     info = question_set_info(str(QUESTIONS))
-    assert info["title"] == "Germ-cell questions" and info["n_questions"] == 9
+    assert info["title"] == "Germ-cell questions" and info["n_questions"] == 10
 
 
 def test_reference_computation_keeps_site_and_histology_distinctions():

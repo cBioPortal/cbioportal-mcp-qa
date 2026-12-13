@@ -287,6 +287,22 @@ def test_clinical_discovery_in_a_study_without_germ_cell_metadata(tmp_path, monk
         "samples_by_code": {"SEM": 2, "MGCT": 1, "CHILD": 1},
     }
     assert result["other_primary_sites_in_families"] == {"Medistinum": 1, "(unknown)": 1}
+    assert "candidate_review" not in result
+    monkeypatch.setattr(
+        "sys.argv",
+        ["tool", "--snapshot-dir", str(tmp_path), "discover", "--clinical-study", "broad", "--review"],
+    )
+    cohorts.main()
+    (reviewed,) = json.loads(capsys.readouterr().out)["studies"]
+    assert reviewed["candidate_review"] is None
+    assert reviewed["missing_review_fields"] == ["CANCER_TYPE"]
+    assert reviewed["mediastinal_candidates"] == result["mediastinal_candidates"]
+    attrs.append("CANCER_TYPE")
+    records[:] = [(*r, "Germ Cell Tumor" if r[1] != "GCT" else "Other") for r in records]
+    cohorts.main()
+    (reviewed,) = json.loads(capsys.readouterr().out)["studies"]
+    assert reviewed["candidate_review"]["broad_samples"] == 4
+    assert reviewed["candidate_review"]["review_samples"] == 0
     study["publicStudy"] = False
     with pytest.raises(SystemExit):
         cohorts.main()
@@ -396,3 +412,62 @@ def test_arm_results_preserve_unmeasured_samples_and_validate_joins(monkeypatch,
     profiles.append(profile)
     with pytest.raises(ValueError, match="Ambiguous"):
         counts()
+
+
+def test_broad_review_is_separate_and_deduplicates_patient_ids():
+    sem = cohorts.Specimen("patient-one", "Mediastinum", "SEM", "SEM")
+    extra = cohorts.Specimen("patient-two", "mediastinum", "EGCT", None)
+    specimens = {
+        "a": sem,
+        "b": sem._replace(code="BYST", family=None),
+        "c": extra,
+        "d": extra._replace(code="NA"),
+        "e": extra._replace(site="Testis"),
+        "f": extra._replace(code="GCT"),
+        "g": sem._replace(patient="patient-three"),
+    }
+    types = {(sid, "CANCER_TYPE"): "germ cell TUMOR" for sid in "abcde"}
+    types[("f", "CANCER_TYPE")] = "Granular Cell Tumor"
+    result = cohorts.review_candidates(specimens, types)
+    assert result == {
+        "broad_samples": 4,
+        "broad_distinct_patients": 2,
+        "strict_samples_outside_broad": 1,
+        "review_samples": 3,
+        "review_distinct_patients": 2,
+        "review_patients_also_in_strict": 1,
+        "additional_patient_ids": 1,
+        "review_by_code": {"BYST": 1, "EGCT": 1, "(unknown)": 1},
+    }
+    assert "patient-" not in json.dumps(result)
+
+
+def test_site_sensitivity_requires_both_ids_and_two_known_sites():
+    sem = cohorts.Specimen("p", "Mediastinum", "SEM", "SEM")
+    nonsem = cohorts.Specimen("q", "Mediastinum", "MGCT", "NSGCT")
+    left = {"a": sem, "b": sem, "c": nonsem, "d": nonsem}
+    right = {
+        "a": nonsem._replace(site="Testis", patient="p"),
+        "b": sem._replace(site="NA"),
+        "c": nonsem._replace(site="testis", patient="unrelated"),
+        "d": nonsem._replace(code="NSGCT"),
+    }
+    result = cohorts.overlap(left, right)
+    assert result["different_primary_site"] == result["different_specimen_family"] == 1
+    sensitivity = result["sensitivity_without_site_conflicts"]
+    assert sensitivity["left"] == {
+        "samples": 3,
+        "distinct_patients": 2,
+        "sem_samples": 1,
+        "nsgct_family_samples": 2,
+    }
+    assert sensitivity["right"]["samples"] == 1
+    assert sensitivity["left"] == cohorts.overlap(right, left)["sensitivity_without_site_conflicts"]["right"]
+    assert all(s.selected for s in left.values())
+
+
+def test_review_flag_requires_study(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["tool", "--snapshot-dir", str(tmp_path), "discover", "--review"])
+    with pytest.raises(SystemExit):
+        cohorts.main()
+    assert "--review requires --clinical-study" in capsys.readouterr().err

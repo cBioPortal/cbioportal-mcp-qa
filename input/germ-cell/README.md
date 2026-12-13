@@ -1,9 +1,9 @@
 # Germ-cell reference questions
 
-`input/questions-germ-cell.yaml` is a separately runnable nine-question set. It checks primary mediastinal seminoma retrieval, primary versus metastatic site, patient versus specimen histology, the limits of a four-patient subgroup, treatment timing, and its relationship to recorded resistance. Two additional questions check study overlap and chromosome arm counts. The main benchmark is unchanged.
+`input/questions-germ-cell.yaml` is a separately runnable ten-question set. It checks primary mediastinal seminoma retrieval, primary versus metastatic site, patient versus specimen histology, the limits of a four-patient subgroup, treatment timing, and its relationship to recorded resistance. Three more questions cover overlap, chromosome arm counts and specimens outside the strict screen. The main benchmark is unchanged.
 
 ```sh
-uv run cbioportal-mcp-qa run --questions-file input/questions-germ-cell.yaml --questions 3001-3009
+uv run cbioportal-mcp-qa run --questions-file input/questions-germ-cell.yaml --questions 3001-3010
 ```
 
 That command calls the configured agent and consumes its account's credits. The first seven question references were checked against public clinical files on **2026-12-05**; no deployed-agent results are included or claimed here. Check the live deployment's data before publishing benchmark scores against these fixed references.
@@ -119,9 +119,9 @@ sample fields instead of searching metadata. No model credentials are needed.
 
 ```sh
 python input/germ-cell/compare_cohorts.py --snapshot-dir /tmp/primary-site discover \
-  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --arm 12p
+  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --arm 12p --review
 python input/germ-cell/compare_cohorts.py --snapshot-dir /tmp/primary-site --offline discover \
-  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --arm 12p
+  --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --arm 12p --review
 ```
 
 The screen follows SEM and NSGCT descendants in the captured cBioPortal cancer
@@ -136,7 +136,7 @@ NSGCT family. None had both in this selection. Patients with both count once
 in the total and in each relevant group. These labels cannot establish pure
 seminoma. Do not add patients across studies without checking overlap.
 
-### Verify questions 3008 and 3009
+### Verify questions 3008 through 3010
 
 Use the two commands above with a fresh snapshot directory. The reference
 uses the December 12, 2026 public API capture. Check for data changes before
@@ -158,3 +158,21 @@ profile and its `12p_status` feature. It counts each selected specimen once.
 Missing rows stay separate from Unchanged. A missing profile or feature
 returns null counts. Multiple matching profiles, duplicate sample calls and
 unexpected values stop the report. A gain cannot establish i(12p) on its own.
+
+For question 3010, use the December 13, 2026 reference. The optional
+`--review` flag also reads sample CANCER_TYPE. It reports specimens with a
+mediastinal primary and the broad label Germ Cell Tumor outside the strict
+screen. These remain separate from the subtype and chromosome arm counts.
+A missing review field yields a null review. Older snapshots can still be
+replayed without the flag.
+
+In MSK-IMPACT 50K the broader label covers 90 specimens from 83 patient IDs.
+The 19 specimens for review have 17 IDs, one shared with the strict screen.
+This adds 16 patient IDs. The code breakdown is for review only.
+
+For each pair, `sensitivity_without_site_conflicts` shows the strict counts
+after temporarily setting aside specimens whose sample and patient IDs match
+but whose known primary sites differ. Each study retains its other specimens.
+For 50K versus MSK 2016 this leaves 10 SEM and 59 NSGCT-family specimens from
+65 patient IDs. [The two records are under review](https://github.com/cBioPortal/datahub/issues/2410).
+The published labels and the original counts are unchanged.
